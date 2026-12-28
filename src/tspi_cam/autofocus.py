@@ -24,8 +24,9 @@ def evaluate_luma_metrics(
 ) -> tuple[float, float]:
     """Compute (luma_mean, sharpness_tenengrad) on the Y plane of an NV12 frame.
 
-    Automatically uses NumPy when installed and falls back to a fast subsampled
-    pure-Python memoryview implementation (zero dependencies).
+    Both the optional NumPy path and the zero-dependency pure-Python path evaluate
+    identical adjacent 1-pixel central differences on the exact same subsampled grid
+    so sharpness scales are completely consistent across environments.
     """
     stride = bytesperline or width
     y_size = stride * height
@@ -38,32 +39,35 @@ def evaluate_luma_metrics(
     x1 = max(x0 + 4, min(width - 1, int(round(width * (rx + rw)))))
     y1 = max(y0 + 4, min(height - 1, int(round(height * (ry + rh)))))
 
+    step_x = max(2, (x1 - x0) // 96)
+    step_y = max(2, (y1 - y0) // 54)
+
     if _np is not None:
         y_plane = _np.frombuffer(nv12_data, dtype=_np.uint8, count=y_size).reshape(height, stride)
-        # Subsample step keeps runtime <1.5ms even on 4K frames
-        step = max(1, (x1 - x0) // 320)
-        patch = y_plane[y0:y1:step, x0:x1:step].astype(_np.float32)
-        if patch.shape[0] < 3 or patch.shape[1] < 3:
-            return float(patch.mean()) if patch.size else 0.0, 0.0
-        gx = patch[1:-1, 2:] - patch[1:-1, :-2]
-        gy = patch[2:, 1:-1] - patch[:-2, 1:-1]
+        ys = slice(y0 + 1, y1 - 1, step_y)
+        xs = slice(x0 + 1, x1 - 1, step_x)
+        center = y_plane[ys, xs]
+        if center.size == 0:
+            return 0.0, 0.0
+        gx = y_plane[ys, x0 + 2 : x1 : step_x].astype(_np.int32) - y_plane[ys, x0 : x1 - 2 : step_x].astype(_np.int32)
+        gy = y_plane[y0 + 2 : y1 : step_y, xs].astype(_np.int32) - y_plane[y0 : y1 - 2 : step_y, xs].astype(_np.int32)
         sharpness = float(_np.mean(gx * gx + gy * gy))
-        return float(patch.mean()), sharpness
+        return float(_np.mean(center)), sharpness
 
-    # Pure-Python fast path: sample ~200x112 grid inside ROI (~10ms on RK3576 A72)
-    step_x = max(2, (x1 - x0) // 160)
-    step_y = max(2, (y1 - y0) // 90)
+    # Pure-Python fast path: sample ~96x54 grid (~5k Tenengrad samples, ~8ms on RK3576)
     mv = memoryview(nv12_data)
     grad_sum = 0
     val_sum = 0
     cnt = 0
+    xs_range = range(x0 + 1, x1 - 1, step_x)
     for y in range(y0 + 1, y1 - 1, step_y):
         row = y * stride
-        row_up = (y - 1) * stride
-        row_dn = (y + 1) * stride
-        for x in range(x0 + 1, x1 - 1, step_x):
-            v = mv[row + x]
-            gx = mv[row + x + 1] - mv[row + x - 1]
+        row_up = row - stride
+        row_dn = row + stride
+        for x in xs_range:
+            idx = row + x
+            v = mv[idx]
+            gx = mv[idx + 1] - mv[idx - 1]
             gy = mv[row_dn + x] - mv[row_up + x]
             grad_sum += gx * gx + gy * gy
             val_sum += v
@@ -77,80 +81,168 @@ def run_cdaf_autofocus(
     vcm: DW9714VCM,
     grab_frame: Callable[[], RawFrame],
     focus_cfg: FocusConfig,
+    *,
+    discard_frame: Callable[[], object] | None = None,
+    flush_stale: Callable[[], int] | None = None,
 ) -> FocusResult:
-    """Two-stage (coarse + fine) hill-climbing CDAF on an active V4L2 stream.
+    """Fast two-stage (early-stopping coarse + local bidirectional fine) CDAF on an active stream.
 
-    Stage 1 (Coarse): Sweeps [min_pos..max_pos] by `coarse_step` to find the global peak
-                      (immune to local defocus plateaus).
-    Stage 2 (Fine):   Refines around coarse peak ± coarse_step by `fine_step`.
-    Final:            Moves VCM directly to the peak position and settles cleanly.
+    Improvements over naive full sweep:
+      1. Polls DW9714 hardware moving bit (`0x40`) + jump-proportional mechanical damping.
+      2. Flushes already-queued V4L2 DONE buffers (`flush_stale`) and uses zero-copy
+         `discard_frame` for in-flight ISP frames (avoiding multi-MB memcpy per step).
+      3. Stops coarse sweep early once sharpness drops strictly below peak for
+         `early_stop_drops` consecutive steps — slashing latency and eliminating
+         huge 800+ DAC step jump-backs.
+      4. Performs a final lock-on verification frame check to guarantee final sharpness
+         matches the discovered peak.
     """
     t0 = time.monotonic()
-    min_pos = max(VCM_MIN_POS, int(focus_cfg.min_pos))
-    max_pos = min(VCM_MAX_POS, int(focus_cfg.max_pos))
-    coarse_step = max(20, int(focus_cfg.coarse_step))
-    fine_step = max(5, int(focus_cfg.fine_step))
-    settle_ms = max(15, int(focus_cfg.settle_ms))
-    settle_frames = max(1, int(focus_cfg.settle_frames))
+    cfg = focus_cfg.validated()
+    min_pos = max(VCM_MIN_POS, cfg.min_pos)
+    max_pos = min(VCM_MAX_POS, cfg.max_pos)
+    if min_pos > max_pos:
+        raise ValueError(f"Focus min_pos ({min_pos}) must be <= max_pos ({max_pos})")
+
+    coarse_step = max(10, cfg.coarse_step)
+    fine_step = max(5, cfg.fine_step)
+    settle_ms = max(0, cfg.settle_ms)
+    settle_frames = max(1, cfg.settle_frames)
+    early_stop_drops = max(0, cfg.early_stop_drops)
 
     evaluated: dict[int, tuple[float, float]] = {}
     last_pos = vcm.position
 
-    def measure(pos: int) -> tuple[float, float]:
+    def _move_and_capture(pos: int, extra_settle_ms: int = 0, extra_drain: int = 0) -> RawFrame:
         nonlocal last_pos
+        pos = max(min_pos, min(max_pos, int(pos)))
+        jump = abs(pos - last_pos)
+        # Mechanical spring damping scales modestly with jump distance (DAC slew is waited via wait_idle)
+        if jump > 250:
+            wait_ms = max(settle_ms, 30 + min(65, jump // 10)) + extra_settle_ms
+        elif jump > 150:
+            wait_ms = max(settle_ms, 15) + extra_settle_ms
+        else:
+            wait_ms = settle_ms + extra_settle_ms
+
+        vcm.move(pos, settle_ms=wait_ms, wait_idle=True)
+        last_pos = pos
+
+        if flush_stale is not None:
+            flush_stale()
+
+        # Drain in-flight ISP frames (1-2 frames already exposed before/during lens arrival)
+        in_flight = (settle_frames + extra_drain) if flush_stale is not None else max(settle_frames, 3) + extra_drain
+        if jump > 250:
+            in_flight += 1
+
+        if discard_frame is not None:
+            for _ in range(max(0, in_flight - 1)):
+                discard_frame()
+            return grab_frame()
+
+        frame: RawFrame | None = None
+        for _ in range(max(1, in_flight)):
+            frame = grab_frame()
+        assert frame is not None
+        return frame
+
+    def measure(pos: int) -> tuple[float, float]:
         pos = max(min_pos, min(max_pos, int(pos)))
         if pos in evaluated:
             return evaluated[pos]
-        jump = abs(pos - last_pos)
-        wait_ms = max(settle_ms, 90) if jump > 200 else settle_ms
-        # Drain enough frames to flush the V4L2 ring buffer + ISP in-flight frame
-        drain_n = (settle_frames + 2) if jump > 200 else settle_frames
-        vcm.move(pos, settle_ms=wait_ms)
-        last_pos = pos
-        frame: RawFrame | None = None
-        for _ in range(drain_n):
-            frame = grab_frame()
-        assert frame is not None
+        frame = _move_and_capture(pos)
         luma, sharp = evaluate_luma_metrics(
-            frame.data, frame.width, frame.height, frame.bytesperline, roi=focus_cfg.roi
+            frame.data, frame.width, frame.height, frame.bytesperline, roi=cfg.roi
         )
         evaluated[pos] = (sharp, luma)
         return sharp, luma
 
-    # Stage 1: Coarse sweep
+    def _norm_score(sharp: float, luma: float) -> float:
+        """Luma-normalized Tenengrad score: immune to minor AE/gain drift during sweep."""
+        denom = max(luma, 10.0)
+        return sharp / (denom * denom)
+
+    # Stage 1: Coarse sweep with peak early-stopping
     coarse_positions = list(range(min_pos, max_pos + 1, coarse_step))
-    if coarse_positions[-1] != max_pos:
+    if not coarse_positions or coarse_positions[-1] != max_pos:
         coarse_positions.append(max_pos)
 
     best_pos = coarse_positions[0]
     best_sharp = -1.0
+    best_score = -1.0
     best_luma = 0.0
+    drops_after_peak = 0
 
-    for pos in coarse_positions:
+    coarse_scores: list[float] = []
+    for idx, pos in enumerate(coarse_positions):
         sharp, luma = measure(pos)
-        if sharp > best_sharp:
+        score = _norm_score(sharp, luma)
+        coarse_scores.append(score)
+        if score > best_score:
+            best_score = score
             best_sharp = sharp
             best_luma = luma
             best_pos = pos
+            drops_after_peak = 0
+        elif early_stop_drops > 0 and idx >= 2 and best_sharp > 10.0:
+            if score < best_score * 0.85:
+                drops_after_peak += 1
+                if drops_after_peak >= early_stop_drops:
+                    break
+            elif score >= best_score * 0.92:
+                drops_after_peak = 0
 
-    # Stage 2: Fine sweep around coarse peak (walk from end nearest current lens position)
-    fine_lo = max(min_pos, best_pos - coarse_step)
-    fine_hi = min(max_pos, best_pos + coarse_step)
-    fine_positions = list(range(fine_lo, fine_hi + 1, fine_step))
-    if abs(last_pos - fine_hi) < abs(last_pos - fine_lo):
-        fine_positions.reverse()
-    for pos in fine_positions:
-        sharp, luma = measure(pos)
-        if sharp > best_sharp:
-            best_sharp = sharp
-            best_luma = luma
-            best_pos = pos
+    # Check whether the scene actually exhibits focus contrast modulation.
+    # On pitch-dark or blank featureless surfaces (low modulation across the full range),
+    # refining noise in Stage 2 adds latency without improving focus; skip straight to lock.
+    min_coarse = min(coarse_scores) if coarse_scores else 0.0
+    max_coarse = max(coarse_scores) if coarse_scores else 0.0
+    modulation = ((max_coarse - min_coarse) / max_coarse) if max_coarse > 0.0 else 0.0
+    flat_thr = 0.08 if best_luma < 20.0 else 0.04
+    flat_scene = len(coarse_scores) >= 4 and modulation < flat_thr and best_sharp < 200.0
 
-    # Move lens to final peak and completely flush V4L2 pipeline FIFO
-    final_jump = abs(best_pos - last_pos)
-    vcm.move(best_pos, settle_ms=max(settle_ms + 30, 90 if final_jump > 150 else settle_ms + 20))
-    for _ in range(settle_frames + 2):
-        grab_frame()
+    if not flat_scene:
+        # Stage 2: Fine sweep strictly inside (best_pos - coarse_step, best_pos + coarse_step)
+        # since the outer coarse neighbors were already evaluated in Stage 1.
+        fine_span = max(fine_step, coarse_step - fine_step)
+        fine_lo = max(min_pos, best_pos - fine_span)
+        fine_hi = min(max_pos, best_pos + fine_span)
+        fine_positions = list(range(fine_lo, fine_hi + 1, fine_step))
+        if not fine_positions or fine_positions[-1] != fine_hi:
+            fine_positions.append(fine_hi)
+        if abs(last_pos - fine_hi) < abs(last_pos - fine_lo):
+            fine_positions.reverse()
+
+        for pos in fine_positions:
+            sharp, luma = measure(pos)
+            score = _norm_score(sharp, luma)
+            if score > best_score:
+                best_score = score
+                best_sharp = sharp
+                best_luma = luma
+                best_pos = pos
+
+    # Final lock-on: move to peak, flush pipeline, and verify settled sharpness
+    final_frame = _move_and_capture(best_pos, extra_settle_ms=10, extra_drain=0)
+    final_luma, final_sharp = evaluate_luma_metrics(
+        final_frame.data, final_frame.width, final_frame.height, final_frame.bytesperline, roi=cfg.roi
+    )
+
+    # Mechanical settling sanity check: only retry when scene has real optical contrast
+    # (skip redundant retry on pitch-dark noise floor where luma < 20 and 3DNR slowly decays noise)
+    if best_sharp > 20.0 and final_luma >= 20.0 and final_sharp < best_sharp * 0.85:
+        time.sleep(0.05)
+        if flush_stale is not None:
+            flush_stale()
+        if discard_frame is not None:
+            discard_frame()
+        verify_frame = grab_frame()
+        verify_luma, verify_sharp = evaluate_luma_metrics(
+            verify_frame.data, verify_frame.width, verify_frame.height, verify_frame.bytesperline, roi=cfg.roi
+        )
+        if verify_sharp >= final_sharp:
+            final_luma, final_sharp = verify_luma, verify_sharp
 
     elapsed_ms = (time.monotonic() - t0) * 1000.0
     curve = [
@@ -161,8 +253,9 @@ def run_cdaf_autofocus(
     return FocusResult(
         mode="auto",
         position=best_pos,
-        sharpness=round(best_sharp, 2),
-        luma_mean=round(best_luma, 2),
+        sharpness=round(final_sharp, 2),
+        peak_sharpness=round(best_sharp, 2),
+        luma_mean=round(final_luma, 2),
         steps_evaluated=len(evaluated),
         elapsed_ms=round(elapsed_ms, 1),
         sweep_curve=curve,

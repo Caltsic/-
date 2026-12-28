@@ -8,7 +8,6 @@ except ImportError:  # pragma: no cover - non-POSIX host (unit test import only)
     fcntl = None  # type: ignore[assignment]
 import os
 import re
-import subprocess
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -50,13 +49,30 @@ def read_sensor_runtime_status(sensor_i2c_id: str) -> str:
         return "unknown"
 
 
-def is_rkaiq_running() -> bool:
-    """Check whether Rockchip's rkaiq_3A_server daemon is active."""
+def is_rkaiq_running(proc_root: str | Path = "/proc") -> bool:
+    """Check whether Rockchip's rkaiq_3A_server daemon is active via pure-Python /proc scan."""
+    root = Path(proc_root)
+    if not root.is_dir():
+        return False
     try:
-        res = subprocess.run(["pidof", "rkaiq_3A_server"], capture_output=True, text=True, timeout=2)
-        return res.returncode == 0 and bool(res.stdout.strip())
+        entries = list(root.iterdir())
     except OSError:
         return False
+
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        try:
+            comm = (entry / "comm").read_text(encoding="utf-8", errors="ignore").strip()
+            if comm == "rkaiq_3A_server":
+                return True
+            if comm.startswith("rkaiq_3A"):
+                cmdline = (entry / "cmdline").read_bytes()
+                if b"rkaiq_3A_server" in cmdline:
+                    return True
+        except OSError:
+            continue
+    return False
 
 
 def probe_i2c_device(bus: int, addr: int) -> tuple[bool, bool]:
@@ -65,6 +81,8 @@ def probe_i2c_device(bus: int, addr: int) -> tuple[bool, bool]:
     Returns:
         (present, accessible)
     """
+    if fcntl is None:
+        return False, False
     dev_path = Path(f"/dev/i2c-{bus}")
     if not dev_path.exists():
         return False, False
@@ -110,18 +128,31 @@ def _find_imx415_subdev() -> tuple[str, str, int, int]:
     )
 
 
+def _verify_selfpath_node(main_dev: str, v4l_sys: Path = Path("/sys/class/video4linux")) -> str | None:
+    """Return sibling rkisp_selfpath device path only if verified in sysfs."""
+    m = re.search(r"video(\d+)$", main_dev)
+    if not m:
+        return None
+    candidate_name = f"video{int(m.group(1)) + 1}"
+    candidate_dev = Path(f"/dev/{candidate_name}")
+    name_file = v4l_sys / candidate_name / "name"
+    try:
+        if candidate_dev.exists() and name_file.read_text(encoding="utf-8").strip() == "rkisp_selfpath":
+            return str(candidate_dev)
+    except OSError:
+        pass
+    return None
+
+
 def _find_rkisp_video_nodes() -> tuple[str, str | None, str | None]:
-    """Resolve active rkisp_mainpath and rkisp_selfpath capture devices."""
+    """Resolve active rkisp_mainpath and verified rkisp_selfpath capture devices."""
     symlink = Path("/dev/video-camera0")
     if symlink.exists():
         resolved = str(symlink.resolve())
-        m = re.search(r"video(\d+)$", resolved)
-        selfpath = f"/dev/video{int(m.group(1)) + 1}" if m else None
-        if selfpath and not Path(selfpath).exists():
-            selfpath = None
+        selfpath = _verify_selfpath_node(resolved)
         return resolved, selfpath, str(symlink)
 
-    # Fallback: find rkisp_mainpath whose media graph contains rkcif-mipi-lvds1 or sensor
+    # Fallback: find rkisp_mainpath entries in sysfs
     v4l_sys = Path("/sys/class/video4linux")
     candidates: list[str] = []
     for entry in sorted(v4l_sys.glob("video*")):
@@ -137,10 +168,7 @@ def _find_rkisp_video_nodes() -> tuple[str, str | None, str | None]:
 
     # Prefer /dev/video42 (rkisp-vir1 on TaishanPi 3M) if present
     main_dev = "/dev/video42" if "/dev/video42" in candidates else candidates[0]
-    m = re.search(r"video(\d+)$", main_dev)
-    selfpath = f"/dev/video{int(m.group(1)) + 1}" if m else None
-    if selfpath and not Path(selfpath).exists():
-        selfpath = None
+    selfpath = _verify_selfpath_node(main_dev, v4l_sys=v4l_sys)
     return main_dev, selfpath, None
 
 
@@ -158,7 +186,7 @@ def discover_camera(
 
     if video_device is not None:
         main_dev = str(Path(video_device).resolve()) if Path(video_device).exists() else video_device
-        selfpath = None
+        selfpath = _verify_selfpath_node(main_dev)
         symlink = "/dev/video-camera0" if Path("/dev/video-camera0").exists() else None
     else:
         main_dev, selfpath, symlink = _find_rkisp_video_nodes()

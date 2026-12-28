@@ -8,16 +8,16 @@
 
 ## 核心特性
 
-1. **零空闲功耗生命周期（Runtime PM + VCM 断电）**
-   - 原生 Linux V4L2 MPLANE (`VIDEO_CAPTURE_MPLANE`) 零拷贝 MMAP 引擎，退出瞬间执行 `STREAMOFF -> munmap -> REQBUFS(0) -> close()`，IMX415 传感器立刻回到 `runtime_status = suspended`。
-   - 同步向 `i2c-5 @ 0x0c` 的 DW9714 兼容音圈马达写入 `PD=1`（`0x80 0x00`），彻底切断对焦线圈保持电流（0 mA）。
-   - 跨进程文件锁（`flock`）防多 Agent 并发冲突。
+1. **零空闲功耗生命周期（Runtime PM + VCM 断电 + 信号清理）**
+   - 原生 Linux V4L2 MPLANE (`VIDEO_CAPTURE_MPLANE`) 零拷贝 MMAP 引擎，退出瞬间（含正常退出、异常、`SIGINT`/`SIGTERM`、守护进程空闲超时）执行 `STREAMOFF -> munmap -> REQBUFS(0) -> close()`，IMX415 传感器立刻回到 `runtime_status = suspended`。
+   - 同步向 `i2c-5 @ 0x0c` 的 DW9714 兼容音圈马达写入 `PD=1`（`0x80 0x00`）切断音圈保持电流，并在唤醒首次移动时自动执行 `t_OPR` 唤醒脉冲 + 硬件忙位轮询确保首帧对焦精准锁存。
+   - 跨进程文件锁（`flock`，优先 `/run/tspi-cam/imx415.lock`，并兼容 Linux `fs.protected_regular=2` 粘滞目录跨用户访问）防多 Agent 并发冲突。
 2. **完整相机参数控制**
    - **分辨率**：`4k`（`3840x2160`）、`2k`、`1080p`、`720p`、`480p` 或任意 `32x32..3840x2160`（8 像素对齐）硬件 ISP 缩放。
    - **硬件无损数码变焦与 ROI 裁剪**：通过 RKISP `VIDIOC_S_SELECTION(crop)` 在硬件级支持 `1.0x–8.0x` 缩放、任意中心点 `--center cx,cy` 或归一化区域 `--roi x,y,w,h`（1080p 输出时 `<= 2.0x` 为真 4K 无损裁剪）。
    - **自动对焦（CDAF）与手动对焦**：在连续流上直接驱动 `i2c-5 0x0c` 音圈马达做粗搜 + 精搜两段式爬山自动对焦（支持自定义对焦 ROI），也支持手动 DAC 位置（`0..1023`）或距离预设（`infinity` / `far` / `mid` / `near` / `macro`）。
    - **帧率 / 曝光 / 增益 / 镜像 / 旋转**：支持 `1–30 fps`、`--exposure`、`--gain`、`--hflip`、`--vflip`、`--rotation 0|90|180|270`。
-   - **硬件编解码加速**：Rockchip MPP 硬件 JPEG（`mppjpegenc`）与硬件 H.264 / H.265 MP4 录像（`mpph264enc` / `mpph265enc`），零第三方 Python 依赖（纯 Python 3.11 标准库）。
+   - **硬件编解码加速**：进程内 PyGObject GStreamer + Rockchip MPP 硬件 JPEG（`mppjpegenc`，支持 `q-factor` / 硬件旋转 / 硬件缩放，1080p ~20-50ms，零临时文件与子进程开销，并自动屏蔽 `librga` stdout 横幅）及安全原子化硬件 H.264 / H.265 MP4 录像（`mpph264enc` / `mpph265enc`），零第三方 Python 依赖。
 3. **双运行模式**
    - **按需单次模式（默认）**：每次调用自动“唤醒 → AE 收敛 → 自动对焦 → 拍照 → 立即休眠断电”。
    - **热待机守护模式（`tspi-cam daemon --idle-timeout 15`）**：多轮连续视觉调用时保持管线热启动（后续拍照 < 150 ms），空闲超过阈值（或手动 `tspi-cam off`）自动彻底休眠。
@@ -98,15 +98,21 @@ with IMX415Camera(CameraConfig(width=1920, height=1080)) as cam:
 
 ### 3. 接入板端 Agent（MCP Server）
 
-在板端 `codex`（`~/.codex/config.toml`）或 `agy` MCP 配置中注册：
+板端安装脚本已自动为 `agy` 注册 `tspi_cam` MCP 服务，也可手动配置：
 
-```toml
-[mcp_servers.tspi_cam]
-command = "/usr/local/bin/tspi-cam"
-args = ["mcp"]
-```
+- **Antigravity CLI (`agy`)**：
+  ```bash
+  agy mcp add tspi_cam tspi-cam mcp
+  agy mcp list
+  ```
+- **Codex (`~/.codex/config.toml`)**：
+  ```toml
+  [mcp_servers.tspi_cam]
+  command = "/usr/local/bin/tspi-cam"
+  args = ["mcp"]
+  ```
 
-可用 MCP 工具：`camera_status`、`camera_capture`、`camera_record_video`、`camera_power_off`。
+可用 MCP 工具（6 个）：`camera_status`、`camera_capture`（支持 4K/PNG 大图自动硬件缩略图内联防爆上下文）、`camera_focus`、`camera_burst`、`camera_record_video`、`camera_power_off`。
 
 ---
 

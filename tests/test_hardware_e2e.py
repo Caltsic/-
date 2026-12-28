@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import os
+import signal
+import socket
+import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -12,9 +17,46 @@ import time
 import unittest
 from pathlib import Path
 
-from tspi_cam import CameraConfig, CameraDaemon, DaemonClient, FocusConfig, IMX415Camera
+from tspi_cam import CameraConfig, CameraDaemon, DaemonClient, DaemonError, FocusConfig, IMX415Camera
+from tspi_cam.discovery import read_sensor_runtime_status
+from tspi_cam.encoder import probe_mp4_info
+from tspi_cam.vcm import DW9714VCM
 
 HAS_HARDWARE = Path("/dev/video-camera0").exists() or os.environ.get("TSPI_CAM_HARDWARE_TEST") == "1"
+
+
+def _jpeg_dimensions(data: bytes) -> tuple[int, int]:
+    """Parse JPEG SOF marker to extract actual encoded (width, height)."""
+    if not data.startswith(b"\xff\xd8"):
+        raise AssertionError("Not a JPEG stream")
+    i = 2
+    while i + 4 < len(data):
+        if data[i] != 0xFF:
+            i += 1
+            continue
+        while i < len(data) and data[i] == 0xFF:
+            i += 1
+        if i >= len(data):
+            break
+        marker = data[i]
+        i += 1
+        if marker in (0xD8, 0xD9, 0x01) or (0xD0 <= marker <= 0xD7):
+            continue
+        if i + 2 > len(data):
+            break
+        seg_len = struct.unpack(">H", data[i : i + 2])[0]
+        if marker in (0xC0, 0xC1, 0xC2) and i + 7 <= len(data):
+            h, w = struct.unpack(">HH", data[i + 3 : i + 7])
+            return int(w), int(h)
+        i += seg_len
+    raise AssertionError("JPEG SOF marker not found")
+
+
+def _read_vcm_hw_state() -> tuple[int, bool]:
+    """Read live DW9714 I2C state directly from hardware without changing its state."""
+    with DW9714VCM(bus=5, addr=0x0C, power_down_on_close=False) as vcm:
+        st = vcm.read_state()
+        return st.position, st.moving
 
 
 @unittest.skipUnless(HAS_HARDWARE, "Requires RK3576 board with IMX415 MIPI-CSI camera")
@@ -25,8 +67,11 @@ class TestHardwareE2E(unittest.TestCase):
         self.assertEqual(st["topology"]["vcm_addr"], 0x0C)
         self.assertTrue(st["topology"]["rkaiq_running"])
         self.assertEqual(st["topology"]["runtime_status"], "suspended")
+        pos, moving = _read_vcm_hw_state()
+        self.assertEqual(pos, 0)
+        self.assertFalse(moving)
 
-    def test_02_capture_4k_and_1080p_af_and_suspend(self) -> None:
+    def test_02_capture_1080p_fast_af_and_4k_and_hw_powerdown(self) -> None:
         with tempfile.TemporaryDirectory(prefix="tspi_e2e_") as td:
             p_1080 = Path(td) / "af_1080p.jpg"
             r1 = IMX415Camera.quick_capture(
@@ -37,21 +82,43 @@ class TestHardwareE2E(unittest.TestCase):
             self.assertTrue(data1.startswith(b"\xff\xd8") and data1.endswith(b"\xff\xd9"))
             self.assertGreater(r1.size_bytes, 5000)
             self.assertIsNotNone(r1.focus)
+            assert r1.focus is not None
+            # AF latency budget <= 1.5s (target <= 1.2s) and final sharpness matches peak
+            self.assertLessEqual(r1.focus["elapsed_ms"], 1500.0, msg=f"AF too slow: {r1.focus}")
+            peak = r1.focus.get("peak_sharpness", r1.focus["sharpness"])
+            min_ratio = 0.85 if r1.luma_mean >= 20.0 else 0.70
+            if peak > 20.0:
+                self.assertGreaterEqual(
+                    r1.sharpness,
+                    peak * min_ratio,
+                    msg=f"Final sharpness {r1.sharpness} below {min_ratio*100:.0f}% of peak {peak}: {r1.focus}",
+                )
             self.assertEqual(r1.sensor_power_after, "suspended")
             self.assertTrue(r1.vcm_powered_down)
+            pos, moving = _read_vcm_hw_state()
+            self.assertEqual((pos, moving), (0, False))
 
             p_4k = Path(td) / "full_4k.jpg"
             r2 = IMX415Camera.quick_capture(
                 p_4k,
-                CameraConfig(width=3840, height=2160, focus=FocusConfig(mode="manual", position=0)),
+                CameraConfig(width=3840, height=2160, focus=FocusConfig(mode="manual", position="infinity")),
             )
             self.assertEqual((r2.width, r2.height), (3840, 2160))
             self.assertGreater(r2.size_bytes, 20000)
             self.assertEqual(r2.sensor_power_after, "suspended")
+            self.assertTrue(r2.vcm_powered_down)
 
-    def test_03_zoom_png_and_rotation(self) -> None:
+    def test_03_zoom_png_rotation_and_metacharacter_paths(self) -> None:
         with tempfile.TemporaryDirectory(prefix="tspi_e2e_zoom_") as td:
-            p_zoom = Path(td) / "zoom2x_rot90.png"
+            p_jpg = Path(td) / "my shot ! (1) ; test.jpg"
+            r_jpg = IMX415Camera.quick_capture(
+                p_jpg,
+                CameraConfig(width=1280, height=720, focus=FocusConfig(mode="off")),
+            )
+            self.assertTrue(p_jpg.exists() and p_jpg.read_bytes().startswith(b"\xff\xd8"))
+            self.assertEqual(r_jpg.sensor_power_after, "suspended")
+
+            p_zoom = Path(td) / "zoom 2x ! (90deg).png"
             res = IMX415Camera.quick_capture(
                 p_zoom,
                 CameraConfig(
@@ -71,19 +138,30 @@ class TestHardwareE2E(unittest.TestCase):
             self.assertEqual(res.crop_rect["width"], 1920)
             self.assertEqual(res.sensor_power_after, "suspended")
 
-    def test_04_hardware_video_recording(self) -> None:
+    def test_04_hardware_video_fps_and_metacharacter_paths(self) -> None:
         with tempfile.TemporaryDirectory(prefix="tspi_e2e_vid_") as td:
-            mp4 = Path(td) / "clip.mp4"
-            res = IMX415Camera(
-                CameraConfig(width=1280, height=720, fps=15.0, zoom=1.5, focus=FocusConfig(mode="off"))
-            ).record_video(mp4, duration_sec=2.0, codec="h264", bitrate_kbps=4000)
-            raw = mp4.read_bytes()
-            self.assertIn(b"ftyp", raw[:32])
-            self.assertGreater(res.size_bytes, 20000)
-            self.assertEqual(res.sensor_power_after, "suspended")
-            self.assertTrue(res.vcm_powered_down)
+            for target_fps in (15.0, 30.0):
+                mp4 = Path(td) / f"my clip ! ({int(target_fps)}fps).mp4"
+                res = IMX415Camera(
+                    CameraConfig(
+                        width=1280,
+                        height=720,
+                        fps=target_fps,
+                        zoom=1.5,
+                        focus=FocusConfig(mode="off"),
+                    )
+                ).record_video(mp4, duration_sec=2.0, codec="h264", bitrate_kbps=4000)
+                raw = mp4.read_bytes()
+                self.assertIn(b"ftyp", raw[:32])
+                self.assertGreater(res.size_bytes, 20000)
+                self.assertEqual(res.sensor_power_after, "suspended")
+                self.assertTrue(res.vcm_powered_down)
+                meta = probe_mp4_info(mp4)
+                self.assertEqual((meta["width"], meta["height"]), (1280, 720))
+                self.assertAlmostEqual(meta["fps"], target_fps, delta=1.5)
+                self.assertAlmostEqual(meta["duration_sec"], 2.0, delta=0.35)
 
-    def test_05_warm_daemon_fast_shot_and_auto_sleep(self) -> None:
+    def test_05_warm_daemon_freshness_speed_resilience_and_auto_sleep(self) -> None:
         sock = f"/tmp/tspi-test-daemon-{os.getpid()}.sock"
         daemon = CameraDaemon(socket_path=sock, idle_timeout_sec=2.5)
         th = threading.Thread(target=daemon.serve_forever, daemon=True)
@@ -96,65 +174,229 @@ class TestHardwareE2E(unittest.TestCase):
                 time.sleep(0.1)
             self.assertTrue(client.is_available())
 
+            # Verify socket permissions are 0o660 (never world-writable 0o666)
+            mode = stat.S_IMODE(Path(sock).stat().st_mode)
+            self.assertEqual(mode, 0o660)
+
+            # Verify a second daemon refuses to clobber the live socket
+            with self.assertRaises(DaemonError):
+                CameraDaemon(socket_path=sock).serve_forever()
+
             with tempfile.TemporaryDirectory(prefix="tspi_e2e_d_") as td:
                 r1 = client.call(
                     "capture",
-                    {"output_path": str(Path(td) / "d1.jpg"), "resolution": "720p", "focus_mode": "off", "close_after": False},
+                    {
+                        "output_path": str(Path(td) / "d1.jpg"),
+                        "resolution": "1080p",
+                        "zoom": 2.0,
+                        "rotation": 90,
+                        "focus_mode": "off",
+                        "close_after": False,
+                    },
                 )
-                self.assertGreater(r1["size_bytes"], 2000)
+                self.assertEqual((r1["width"], r1["height"]), (1080, 1920))
+                self.assertTrue(r1["vcm_powered_down"])
 
-                # Second shot while warm should be significantly faster
-                t0 = time.monotonic()
+                # Next shot without zoom/rotation must NOT inherit zoom=2.0/rotation=90!
                 r2 = client.call(
                     "capture",
-                    {"output_path": str(Path(td) / "d2.jpg"), "resolution": "720p", "focus_mode": "keep", "close_after": False},
+                    {
+                        "output_path": str(Path(td) / "d2.jpg"),
+                        "resolution": "1080p",
+                        "focus_mode": "keep",
+                        "close_after": False,
+                    },
+                )
+                self.assertEqual((r2["width"], r2["height"]), (1920, 1080))
+                self.assertEqual(r2["zoom"], 1.0)
+
+                # Pause 1.1s -> warm shot must be fast (<300ms) AND return a genuinely fresh frame!
+                time.sleep(1.1)
+                st_mid = client.call("status")
+                self.assertGreaterEqual(st_mid["daemon"]["idle_seconds"], 0.9)
+
+                t0 = time.monotonic()
+                r3 = client.call(
+                    "capture",
+                    {
+                        "output_path": str(Path(td) / "d3.jpg"),
+                        "resolution": "1080p",
+                        "focus_mode": "keep",
+                        "close_after": False,
+                    },
                 )
                 dt_ms = (time.monotonic() - t0) * 1000.0
-                self.assertGreater(r2["size_bytes"], 2000)
-                self.assertLess(dt_ms, 1500.0)
+                self.assertGreater(r3["size_bytes"], 2000)
+                self.assertLess(dt_ms, 300.0, msg=f"Warm 1080p shot too slow: {dt_ms:.1f}ms")
+                self.assertGreaterEqual(
+                    r3["frame_sequence"] - r2["frame_sequence"],
+                    15,
+                    msg="Warm capture returned stale V4L2 ring-buffer frame!",
+                )
+                self.assertGreaterEqual(r3["frame_timestamp_sec"] - r2["frame_timestamp_sec"], 0.8)
 
-            # Wait past idle_timeout -> camera should auto-close to suspended!
-            time.sleep(3.5)
+                # Abrupt client disconnect must NOT crash daemon
+                abrupt = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                abrupt.connect(sock)
+                abrupt.sendall(b'{"method":"ping"}\n')
+                abrupt.close()
+                time.sleep(0.05)
+                self.assertTrue(client.is_available())
+
+            # Wait past idle_timeout while polling status (polling MUST NOT reset idle timer!)
+            time.sleep(1.4)
+            _ = client.call("status")
+            time.sleep(1.6)
             st = client.call("status")
             self.assertFalse(st["daemon"]["camera_open"])
             self.assertEqual(st["topology"]["runtime_status"], "suspended")
+
+            # Leave VCM energized externally, then verify daemon `close` STILL powers it down!
+            with DW9714VCM(bus=5, addr=0x0C, power_down_on_close=False) as vcm:
+                vcm.move(400, settle_ms=20)
+            off_res = client.call("close")
+            self.assertTrue(off_res["vcm_powered_down"])
+            pos, moving = _read_vcm_hw_state()
+            self.assertEqual((pos, moving), (0, False))
+
             client.call("shutdown")
         finally:
             th.join(timeout=5.0)
 
-    def test_06_cli_and_mcp_stdio(self) -> None:
+    def test_06_sigterm_video_leaves_zero_idle_power_and_no_orphans(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="tspi_e2e_sig_") as td:
+            out_mp4 = Path(td) / "aborted.mp4"
+            proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-m",
+                    "tspi_cam.cli",
+                    "--no-daemon",
+                    "video",
+                    "-o",
+                    str(out_mp4),
+                    "--duration",
+                    "10",
+                    "--res",
+                    "720p",
+                    "--af",
+                    "off",
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            try:
+                # Wait until IMX415 becomes active (recording started)
+                for _ in range(40):
+                    if read_sensor_runtime_status("5-0037") == "active":
+                        break
+                    time.sleep(0.1)
+                proc.send_signal(signal.SIGTERM)
+                proc.wait(timeout=8.0)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=3.0)
+                if proc.stdout is not None:
+                    proc.stdout.close()
+                if proc.stderr is not None:
+                    proc.stderr.close()
+
+            time.sleep(0.25)
+            self.assertEqual(read_sensor_runtime_status("5-0037"), "suspended")
+            pos, moving = _read_vcm_hw_state()
+            self.assertEqual((pos, moving), (0, False))
+            # No incomplete mp4 left behind on aborted recording
+            self.assertFalse(out_mp4.exists())
+
+    def test_07_cli_default_path_mcp_guard_and_clean_stdout(self) -> None:
         cli = subprocess.run(
-            [sys.executable, "-m", "tspi_cam.cli", "selftest", "--json"],
+            [sys.executable, "-m", "tspi_cam.cli", "--no-daemon", "selftest", "--json"],
             capture_output=True,
             text=True,
             timeout=60,
         )
         self.assertEqual(cli.returncode, 0, msg=cli.stderr + cli.stdout)
+        # Must be pure valid JSON (no librga stdout pollution!)
         payload = json.loads(cli.stdout)
         self.assertTrue(payload["all_passed"])
 
-        # MCP stdio round-trip (initialize -> tools/list -> camera_status)
-        reqs = "\n".join(
-            [
-                json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
-                json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
-                json.dumps({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "camera_status", "arguments": {}}}),
-            ]
-        ) + "\n"
-        mcp = subprocess.run(
-            [sys.executable, "-m", "tspi_cam.cli", "mcp"],
-            input=reqs,
+        # Capture without -o and without --base64 must auto-save to default path
+        cap = subprocess.run(
+            [sys.executable, "-m", "tspi_cam.cli", "--no-daemon", "capture", "--res", "720p", "--af", "off", "--json"],
             capture_output=True,
             text=True,
-            timeout=20,
+            timeout=30,
         )
-        self.assertEqual(mcp.returncode, 0, msg=mcp.stderr)
-        lines = [json.loads(line) for line in mcp.stdout.strip().splitlines() if line.strip()]
-        self.assertEqual(len(lines), 3)
-        self.assertEqual(lines[0]["result"]["serverInfo"]["name"], "tspi-imx415-cam")
-        self.assertEqual(len(lines[1]["result"]["tools"]), 4)
-        status_json = json.loads(lines[2]["result"]["content"][0]["text"])
-        self.assertEqual(status_json["topology"]["runtime_status"], "suspended")
+        self.assertEqual(cap.returncode, 0, msg=cap.stderr + cap.stdout)
+        cap_json = json.loads(cap.stdout)
+        self.assertIsNotNone(cap_json["path"])
+        auto_file = Path(cap_json["path"])
+        self.assertTrue(auto_file.exists() and auto_file.stat().st_size > 2000)
+        auto_file.unlink(missing_ok=True)
+
+        # MCP stdio round-trip including 4K capture with inline payload guard
+        with tempfile.TemporaryDirectory(prefix="tspi_e2e_mcp_") as td:
+            out_4k = str(Path(td) / "mcp_4k.jpg")
+            reqs = "\n".join(
+                [
+                    json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+                    json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+                    json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 3,
+                            "method": "tools/call",
+                            "params": {"name": "camera_status", "arguments": {}},
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 4,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "camera_capture",
+                                "arguments": {
+                                    "output_path": out_4k,
+                                    "resolution": "4k",
+                                    "rotation": 90,
+                                    "focus_mode": "off",
+                                    "return_image": True,
+                                    "max_inline_bytes": 150000,
+                                    "inline_max_width": 1280,
+                                },
+                            },
+                        }
+                    ),
+                ]
+            ) + "\n"
+            mcp = subprocess.run(
+                [sys.executable, "-m", "tspi_cam.cli", "mcp"],
+                input=reqs,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(mcp.returncode, 0, msg=mcp.stderr)
+            lines = [json.loads(line) for line in mcp.stdout.strip().splitlines() if line.strip()]
+            self.assertEqual(len(lines), 4)
+            self.assertEqual(lines[0]["result"]["serverInfo"]["name"], "tspi-imx415-cam")
+            self.assertEqual(len(lines[1]["result"]["tools"]), 6)
+            status_json = json.loads(lines[2]["result"]["content"][0]["text"])
+            self.assertEqual(status_json["topology"]["runtime_status"], "suspended")
+
+            cap_blocks = lines[3]["result"]["content"]
+            cap_meta = json.loads(cap_blocks[0]["text"])
+            self.assertEqual((cap_meta["width"], cap_meta["height"]), (2160, 3840))
+            self.assertEqual(cap_meta["sensor_power_after"], "suspended")
+            self.assertEqual(cap_meta["inline_image_mode"], "preview_downscaled")
+            self.assertTrue(Path(out_4k).exists())
+            self.assertEqual(_jpeg_dimensions(Path(out_4k).read_bytes()), (2160, 3840))
+            self.assertLessEqual(cap_meta["inline_image_bytes"], 150000)
+            # Decoded inline preview MUST preserve 9:16 portrait aspect (720x1280), never squashed!
+            preview_bytes = base64.b64decode(cap_blocks[1]["data"])
+            self.assertEqual(_jpeg_dimensions(preview_bytes), (720, 1280))
 
 
 if __name__ == "__main__":
