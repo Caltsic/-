@@ -1,0 +1,12 @@
+[Unit]
+Description=TaishanPi RK3576 IMX415 Warm Camera Daemon (Auto Idle Sleep)
+After=multi-user.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/tspi-cam daemon --idle-timeout 15 --socket /tmp/tspi-imx415-cam.sock
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

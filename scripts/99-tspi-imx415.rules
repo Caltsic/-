@@ -1,0 +1,4 @@
+# Allow members of video/i2c groups (such as lckfb) to control IMX415 + VCM 0x0c without sudo
+KERNEL=="i2c-[0-9]*", GROUP="i2c", MODE="0660"
+SUBSYSTEM=="video4linux", GROUP="video", MODE="0660"
+SUBSYSTEM=="media", GROUP="video", MODE="0660"

@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tspi-imx415-cam"
+version = "0.1.0"
+description = "Low-power on-demand MIPI-CSI IMX415 autofocus camera driver, CLI, daemon, and MCP server for TaishanPi 3M (RK3576)"
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "MIT"}
+authors = [
+    {name = "Caltsic"}
+]
+keywords = ["rk3576", "imx415", "taishanpi", "v4l2", "autofocus", "mcp", "camera"]
+dependencies = []
+
+[project.scripts]
+tspi-cam = "tspi_cam.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
