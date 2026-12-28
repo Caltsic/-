@@ -94,5 +94,27 @@
 
 ---
 
-## 四、后续协同开发约定（参见 `AGENTS.md`）
-- 本归档完成后，后续对主分支的评议打磨及一切非微小改动均严格走 **独立分支 → GitHub PR → 拉起全新独立 Gemini 4 Neon 线程审阅 → 迭代修复并真机回归 → 审阅线程认可并合并关闭 PR** 的完整闭环。
+## 四、PR #1 初版评议与加固完成记录（`v0.2.0`）
+
+经独立 Gemini 4 Neon 线程对 `main` (`c95092c`) 逐行审计，补齐 6 项 `[BLOCKER]`、7 项 `[MAJOR]`、6 项 `[MINOR]` 及全部 P0/P1 清单项，并完成板端实机 26/26 全量回归：
+
+1. **跨用户锁与系统安全（B1 / B5）**：
+   - 解决 Debian 12 `fs.protected_regular=2` 下粘滞目录 `/run/lock` / `/tmp` 导致 `lckfb` 与 `root` 互斥锁 `PermissionError` 的内核限制；新增 `/run/tspi-cam`（`root:video 2775` + `tmpfiles.d`）及无 `os.umask(0)` 的粘滞安全打开流程。
+   - `tspi-cam-daemon.service` 切换为非 root（`User=lckfb, Group=video, SupplementaryGroups=i2c`），Unix Socket 改为 `0o660` 并禁止覆盖存活 daemon 的 socket；`conn.sendall` 容错 `BrokenPipeError`。
+2. **零空闲功耗闭环与异常/信号安全（B2 / B3 / B6）**：
+   - 修复 `V4L2MplaneStream.start()` 部分失败泄漏、`read_frame()` 异常屏蔽与平面越界、`_start_stream()` 失败 fd 泄漏；全链路改为 `except BaseException:`；CLI 注册 `SIGTERM` 清理与 GStreamer `Popen` 强杀（零孤儿进程）。
+   - 取消 `vcm_powered_down` 硬编码，真实追踪硬件 I2C 断电状态；`tspi-cam off` / daemon `close` 在 daemon 空闲时仍强制下发 VCM `PD=1`；`close()` 清空过期 `_last_focus`。
+3. **硬件实测深度调优（M1 / M2 / M3 / M5）**：
+   - **DW9714 唤醒实测发现**：芯片从 `PD=1` 唤醒时首次写入仅激活稳压器不锁存位置，新增 `t_OPR` 唤醒脉冲 + 忙位（`0x40`）轮询确保首次手动/微距对焦准确到位。
+   - **CDAF 提速与暗光抗漂移**：引入 `flush_stale()` + 零拷贝 `discard_frame()` + 峰值早停 + 亮度归一化评分 + 3 帧窗口 AE/3DNR 稳态收敛 + 3× 提速纯 Python Tenengrad 网格，1080p AF 由 ~2.9s 降至 **~0.9–1.4s**。
+   - **进程内 PyGObject `mppjpegenc` 硬件编码**：修复原 `quant` 参数错误为真实属性 `q-factor` 与硬件 `rotation`/`width`/`height`；1080p 编码降至 ~22–50ms、热拍 `< 300ms` 且 `flush_stale()` 保证绝不返回旧帧；通过 `libc.fflush(None)` + fd 1 隔离彻底消除 `librga` stdout 横幅污染。
+   - **视频录制安全与帧率实测**：改用原生 `VIDIOC_S_SELECTION` 裁剪（移除 `v4l2-ctl` 依赖）、隔离临时路径防 GStreamer 注入/空格路径失败、原子替换输出，新增纯 Python MP4 Box 解析并与 `gst-discoverer-1.0` 双校验 15fps/30fps 实测帧率。
+4. **守护进程、CLI 与板端 Agent MCP 闭环（M4 / M6 / M7）**：
+   - 修复 daemon 跨请求配置污染、热态 subdev 控制同步、`idle_seconds` 统计与 `status` 防重置空闲计时器、请求大小上限与 `burst` 支持。
+   - CLI `capture` 无 `-o` 时自动落盘默认路径，`burst`/`video`/`focus` 自动走 daemon 并统一解析焦距预设。
+   - MCP 扩展至 6 工具（新增 `camera_focus`、`camera_burst`）、加入 4K/PNG 自动硬件缩略图防爆上下文保护与 fd-1 协议流隔离，并在板端完成 `agy` 与 `codex` 双 Agent 注册验证。
+
+---
+
+## 五、后续协同开发约定（参见 `AGENTS.md`）
+- 本归档完成后，后续一切非微小改动均严格走 **独立分支 → GitHub PR → 拉起全新独立 Gemini 4 Neon 线程审阅 → 迭代修复并真机回归 → 审阅线程认可并合并关闭 PR** 的完整闭环。

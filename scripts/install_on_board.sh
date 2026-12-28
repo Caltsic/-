@@ -4,13 +4,14 @@ set -euo pipefail
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 INSTALL_ROOT="/opt/imx415-cam"
 
-echo "[1/4] Syncing source to ${INSTALL_ROOT}..."
+echo "[1/5] Syncing source cleanly to ${INSTALL_ROOT}..."
 mkdir -p "${INSTALL_ROOT}"
 if [ "${REPO_DIR}" != "${INSTALL_ROOT}" ]; then
+    rm -rf "${INSTALL_ROOT}/src" "${INSTALL_ROOT}/tests" "${INSTALL_ROOT}/scripts"
     cp -r "${REPO_DIR}/src" "${REPO_DIR}/tests" "${REPO_DIR}/scripts" "${REPO_DIR}/pyproject.toml" "${REPO_DIR}/README.md" "${INSTALL_ROOT}/"
 fi
 
-echo "[2/4] Installing tspi_cam Python package and /usr/local/bin/tspi-cam..."
+echo "[2/5] Installing tspi_cam Python package and /usr/local/bin/tspi-cam..."
 SITE_DIR="$(python3 -c 'import sysconfig; print(sysconfig.get_path("purelib"))')"
 echo "${INSTALL_ROOT}/src" > "${SITE_DIR}/tspi_cam.pth"
 
@@ -21,18 +22,30 @@ raise SystemExit(main())
 EOF
 chmod 755 /usr/local/bin/tspi-cam
 
-echo "[3/4] Configuring non-root camera & I2C VCM permissions (udev + i2c group)..."
+echo "[3/5] Configuring non-root camera, I2C VCM permissions, and /run/tspi-cam runtime dir..."
+groupadd -f i2c || true
 install -m 644 "${INSTALL_ROOT}/scripts/99-tspi-imx415.rules" /etc/udev/rules.d/99-tspi-imx415.rules
+install -m 644 "${INSTALL_ROOT}/scripts/tspi-cam.tmpfiles.conf" /etc/tmpfiles.d/tspi-cam.conf
 if id lckfb >/dev/null 2>&1; then
     usermod -aG video,i2c lckfb || true
 fi
+mkdir -p /run/tspi-cam
+chown root:video /run/tspi-cam
+chmod 2775 /run/tspi-cam
+systemd-tmpfiles --create /etc/tmpfiles.d/tspi-cam.conf >/dev/null 2>&1 || true
+
 udevadm control --reload-rules >/dev/null 2>&1 || true
-udevadm trigger --subsystem-match=i2c-dev >/dev/null 2>&1 || true
+udevadm trigger --subsystem-match=i2c-dev --subsystem-match=video4linux --subsystem-match=media >/dev/null 2>&1 || true
 chgrp i2c /dev/i2c-5 2>/dev/null || true
 chmod 660 /dev/i2c-5 2>/dev/null || true
 
-echo "[4/4] Installing optional systemd service (disabled by default for zero background overhead)..."
+echo "[4/5] Installing non-root systemd daemon service (disabled by default for zero background overhead)..."
 install -m 644 "${INSTALL_ROOT}/scripts/tspi-cam-daemon.service" /etc/systemd/system/tspi-cam-daemon.service
 systemctl daemon-reload >/dev/null 2>&1 || true
+
+echo "[5/5] Registering MCP server for on-board agents (agy / codex) if installed..."
+if command -v agy >/dev/null 2>&1 && id lckfb >/dev/null 2>&1; then
+    su - lckfb -c 'agy mcp add tspi_cam tspi-cam mcp' >/dev/null 2>&1 || true
+fi
 
 echo "Done! Verify with: tspi-cam status --json"
