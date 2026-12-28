@@ -1,0 +1,98 @@
+# 开发进度与硬件探索归档（Round 1 基线）
+
+- **归档日期**：2026-12-29
+- **仓库地址**：`https://github.com/Caltsic/-.git`
+- **基线提交**：`main` (`a1242c9`)
+- **目标平台**：立创·泰山派 3M（RK3576，4GB RAM + 64GB eMMC，AP6256 Wi-Fi）
+- **目标模组**：800 万像素无畸变 105° 自动对焦 Sony IMX415 MIPI-CSI 摄像头
+
+---
+
+## 一、前期环境搭建与硬件探索发现
+
+### 1. 板端系统与 Agent 基础环境
+- **系统切换**：开发板原出厂为 Android 14（Linux 6.1.99）；通过实测 `SDIO 02D0:A9BF`（`bcmdhd`）确认板载 Wi-Fi 模组为 **AP6256**（非 RTL8852BE），已通过瑞芯微官方 `upgrade_tool v2.49` 刷入校验通过的 `TaishanPi-3M-RK3576_Debian12-Xfce_AP6256-mSATA.img`（MD5 `1191ae02b4b992b3188f9adc3ec8e33f`）。
+- **网络与远程**：
+  - Wi-Fi：`MR.WHALE`（`wlan0`，`autoconnect=yes`，IP `192.168.18.194/22`，外网直通）。
+  - SSH：`openssh-server` 运行正常，已部署 `id_ed25519_taishanpi` 免密登录（`lckfb` / `root`），主机侧 `Host taishanpi` 及新主机指纹已同步。
+- **板端 AI Agent 运行环境**：
+  - Node.js `v22.20.0`（ARM64）+ `@openai/codex v0.180.0`（接入 `https://api.aiourstory.top/v1`，默认 `gpt-6.3-astra`，已注册 `[mcp_servers.tspi_cam]`）。
+  - Antigravity CLI `agy 1.6.4`（ARM64，接入本地 `agy-relay.service` `127.0.0.1:8787 -> https://api.aiourstory.top`，默认 `gemini-4-neon-xhigh`）。
+
+### 2. IMX415 + RK3576 摄像头核心硬件发现（均为真机实测）
+1. **MIPI-CSI 媒体链路**：
+   - Sensor：`m01_b_imx415 5-0037`（I2C-5 `0x37`，内核驱动 `imx415` 已绑定，芯片 ID `0x0000e0`，4-lane MIPI-CSI，`pixel_rate = 356.8 MHz`，`/dev/v4l-subdev7`）。
+   - 完整管线：`m01_b_imx415 5-0037` → `csi2-dphy0` → `rkcif-mipi-lvds1`（`/dev/media1`）→ `rkisp-vir1`（`/dev/media4`）→ **`/dev/video42` (`rkisp_mainpath`)**，系统自动建立软链 **`/dev/video-camera0 -> /dev/video42`**；另存在 `rkisp_selfpath`（`/dev/video43`）与 `rkvpss-vir1`（`/dev/video65..68`）。
+2. **VCM 自动对焦音圈马达（关键发现）**：
+   - `i2cdetect -y 5` 扫出 **`0x0c`** 在线响应 ACK；经写入/读回与实拍锐度曲线验证，该芯片为标准 **DW9714 兼容 10-bit VCM 驱动**（`0` = 无穷远/远景，`1023` = 微距，读回 bit6 `0x40` 为运动标志，`[0x80, 0x00]` 为 `PD=1` 断电）。
+   - **出厂系统缺口**：当前 Debian 12 设备树 `/proc/device-tree/i2c@2ac80000` 未挂载 `0x0c` 节点，内核与 `/lib/modules` 也未编译 `dw9714` 驱动。因此 Round 1 驱动采用用户态直驱 `/dev/i2c-5 @ 0x0c` + udev 赋予 `i2c` 组免 sudo 权限的方案，免重编内核即可实现完整自动/手动对焦与精准断电。
+3. **硬件低功耗 Runtime PM（关键发现）**：
+   - `/sys/bus/i2c/devices/5-0037/power/control = auto`。
+   - 实测 V4L2 流开启时 `runtime_status = active`，一旦 `STREAMOFF -> munmap -> REQBUFS(0) -> close(fd)`，传感器在 `<100 ms` 内自动回落为 **`suspended`**。
+   - 配合向 VCM `0x0c` 发送 `PD=1`（`[0x80, 0x00]`）切断音圈保持电流，实现了真正的零空闲功耗。
+4. **ISP 硬件裁剪与缩放能力**：
+   - `/dev/video42`（`VIDEO_CAPTURE_MPLANE`，Capabilities `0x84201000`）原生支持 `32×32..3840×2160`（8 像素步进）硬件缩放与 `VIDIOC_S_SELECTION(V4L2_SEL_TGT_CROP)` 硬件 ROI 裁剪。
+   - 1080p 输出下 `1.0x–2.0x` 为真 4K 无损裁剪放大。
+5. **RK3576 Linux 6.1.99 `aarch64` V4L2 ABI 实测**：
+   - 用板端 `gcc` 编译头校验确认：`sizeof(v4l2_format)=208`（`fmt` offset `8`）、`sizeof(v4l2_pix_format_mplane)=192`、`sizeof(v4l2_requestbuffers)=20`、`sizeof(v4l2_buffer)=88`（`m` offset `64`, `length` offset `72`）、`sizeof(v4l2_plane)=64`（`m` offset `8`, `data_offset` offset `16`）、`sizeof(v4l2_selection)=64`、`sizeof(v4l2_control)=8`。
+6. **3A 与硬件编解码发现**：
+   - `/usr/bin/rkaiq_3A_server` 常驻并加载 `/etc/iqfiles/imx415_CMK-OT2022-PX1_IR0147-50IRC-8M-F20.json` 负责 AE/AWB。
+   - 实测 `rkaiq_3A_server` 在流启动时会覆盖传感器 `vertical_blanking`，单纯起流前写 `vblank` 无法锁定帧率。
+   - GStreamer 硬件插件 `mppjpegenc`、`mpph264enc`、`mpph265enc` 均预装且可用；`PyGObject` (`gi 3.42.2`) 预装；`numpy`/`cv2`/`PIL` 未预装。
+
+---
+
+## 二、Round 1 任务完成度清单
+
+| 模块 / 能力 | 文件 | 状态 | 验证证据 |
+| :--- | :--- | :--- | :--- |
+| 硬件自动发现 & PM 状态监控 | `src/tspi_cam/discovery.py` | 已完成 | 实测识别 `5-0037`、`/dev/video42`、`0x0c`、`rkaiq`、`suspended` |
+| 跨进程排他锁 (`flock`) | `src/tspi_cam/lock.py` | 已完成 | 防止多 Agent 并发抢占 V4L2/I2C |
+| DW9714 VCM 对焦驱动 & `PD=1` 断电 | `src/tspi_cam/vcm.py` | 已完成 | 单元测试 + 真机写读校验 + 异常退出强制断电 |
+| 原生 V4L2 MPLANE 零拷贝引擎 | `src/tspi_cam/v4l2_native.py` | 已完成 | 精确匹配 `aarch64` ABI，支持硬件 `crop`、缩放与 Subdev 控制 |
+| 两段式 CDAF 自动对焦引擎 | `src/tspi_cam/autofocus.py` | 已完成（待优化速度与大跳稳态） | 实测清晰度从 `194` 提升至 `736+`（见下方已知问题 #1） |
+| Rockchip MPP 硬件图/视频编码 | `src/tspi_cam/encoder.py` | 已完成（待优化子进程开销与转义） | 实测 4K/1080p `mppjpegenc`、PNG+旋转、`mpph264enc` MP4 |
+| 高层控制器（单次按需 & 上下文热拍） | `src/tspi_cam/camera.py` | 已完成 | 拍完自动 `suspended` + `vcm_powered_down=True` |
+| 热待机守护进程（自动空闲休眠） | `src/tspi_cam/daemon.py` | 已完成 | 实测连续抓拍加速 + 2.5s 空闲后自动休眠至 `suspended` |
+| Agent CLI（`tspi-cam --json`） | `src/tspi_cam/cli.py` | 已完成 | `status/capture/burst/video/focus/off/daemon/mcp/selftest` |
+| 零依赖 MCP stdio 服务 | `src/tspi_cam/mcp_server.py` | 已完成（可补工具与 `agy` 接入） | 实测 JSON-RPC `initialize/tools/list/camera_status`；已接入板端 `codex` |
+| 板端一键安装与免 root udev 权限 | `scripts/install_on_board.sh` | 已完成 | 非 root 用户 `lckfb` 跑通全部 17 项测试 |
+| 单元测试 + 真机硬件 E2E 套件 | `tests/*.py` | **17/17 通过** | PC 端 11/11 OK（6 skipped），板端 `lckfb` 17/17 OK（20.4s） |
+
+---
+
+## 三、已知问题、技术债与初版评议（PR #1）重点清单
+
+以下问题均为 Round 1 真机实测与代码自查中发现，作为下一轮 **PR 评议与初版打磨** 的输入清单：
+
+### P0 — 影响体验、稳定性或安全的关键项
+1. **CDAF 自动对焦大跨度回跳机械到位延迟 & 耗时偏长（当前 ~2.9s）**：
+   - 真机日志显示：粗搜到 `920` 后回跳至精搜起点 `80` 时，`pos=80` 锐度仅 `60.39`（而相邻 `pos=90` 为 `579.28`），说明 DW9714 在 `slew_code=0x04` 下大跨度回跳需要更长的机械稳定时间（约 150–200ms），或者应当改用**峰值早停（单峰下降连续 N 步停止粗搜，避免无意义扫到 920）+ 局部双向精搜**，预期可将 AF 耗时从 ~2.9s 压缩至 **<= 1.2s** 且消除大跨度回跳误差。
+2. **GStreamer `gst-launch-1.0` 命令拼接路径安全与热启动开销**：
+   - `encoder.py` 目前把文件路径直接拼入 `location={path}`，若路径包含空格或特殊字符会导致 GStreamer 解析失败（虽然内部暂存目录无空格，但 `record_hardware_video` 的 `output_path` 由用户/Agent 传入，存在真实 bug 风险！）。
+   - 每次单帧编码落盘临时 `.nv12` 再拉起 `gst-launch-1.0` 子进程，在热待机模式下限制了连拍速度；可考虑优先采用临时无空格中转文件 + 原子 `os.replace` 修复路径安全，并评估用板端预装的 `gi`（PyGObject GStreamer）或纯内存管道降延迟。
+3. **`V4L2MplaneStream.read_frame` 异常屏蔽与资源边界**：
+   - `finally` 中无条件 `_xioctl(VIDIOC_QBUF)`，若设备异常掉线导致 `try` 块和 `finally` 块都报错，原始异常会被覆盖；此外 `set_crop` / `configure` 失败时状态重置和 `bytesperline` 对齐的边界处理需重点审阅。
+
+### P1 — 功能完整度与 Agent 易用性打磨
+4. **帧率（FPS）控制闭环与 `rkaiq_3A_server` 交互**：
+   - 当前在流启动前写 `vertical_blanking` 会被 `rkaiq_3A_server` 重置；需要验证并实现可靠的 FPS 策略（例如视频录制精确控制帧率并实测 `ffprobe`/元数据校验实际帧率；以及单流连拍的软件帧率限速/曝光协同）。
+5. **板端 `agy` MCP 接入与 MCP 工具补齐**：
+   - 目前仅将 `[mcp_servers.tspi_cam]` 写入了板端 `codex` 配置；还需确认并配置板端 `agy` 的 MCP 接入并做真实 Agent 工具调用验证。
+   - MCP 工具集可补充 `camera_focus`、`camera_burst`（以及对 `camera_capture` 返回过大 4K base64 时提供清晰提示或缩略图选项，防止撑爆 Agent 上下文）。
+6. **`daemon.py` 健壮性与协议边界**：
+   - `DaemonClient` / `CameraDaemon` 当前按单行 JSON 通信，需增加消息大小上限保护、客户端超时/半关闭处理、热拍后 `sensor_power_after` 与 `vcm_powered_down` 状态字段精确汇报（避免热待机保留开启时语义含糊），并补充并发请求测试。
+7. **`cli.py` 交互边界**：
+   - `tspi-cam capture` 未指定 `-o` 且未指定 `--base64` 时目前仍执行拍照却丢弃图像数据；应默认保存到 `/tmp/tspi_cam_<ts>.jpg` 或明确给出路径。
+8. **实拍样张主观质量检查**：
+   - 在光线充足场景下拉取 4K / 1080p / 2x 无损放大 / 近距微距对焦样张，人工确认无偏色、无过曝/欠曝、105° 无畸变边缘正常且焦平面清晰。
+
+### P2 — 工程化与长期维护
+9. **代码质量与仓库规范**：
+   - 统一仓库换行符为 LF（已补充 `.gitattributes`）。
+   - 为关键模块补齐边界单测（含 `v4l2_native` 异常路径、`encoder` 特殊路径、`daemon` 并发与超时、`cli` 参数组合）。
+
+---
+
+## 四、后续协同开发约定（参见 `AGENTS.md`）
+- 本归档完成后，后续对主分支的评议打磨及一切非微小改动均严格走 **独立分支 → GitHub PR → 拉起全新独立 Gemini 4 Neon 线程审阅 → 迭代修复并真机回归 → 审阅线程认可并合并关闭 PR** 的完整闭环。

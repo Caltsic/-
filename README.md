@@ -112,4 +112,5 @@ args = ["mcp"]
 
 ## 开发与协作规范
 
-参见 [AGENTS.md](./AGENTS.md)：首版合入 `main` 后，所有非微小改动均走独立分支 + GitHub PR + 全新独立 Gemini 4 Neon 线程审阅并由审阅方合并关闭。
+- 开发进度、硬件探索发现与已知待优化问题归档：[docs/DEVELOPMENT_STATUS.md](./docs/DEVELOPMENT_STATUS.md)
+- PR 与独立审阅流程规范：[AGENTS.md](./AGENTS.md)（首版合入 `main` 后，所有非微小改动均走独立分支 + GitHub PR + 全新独立 Gemini 4 Neon 线程审阅并由审阅方合并关闭）。
