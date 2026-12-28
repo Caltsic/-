@@ -8,9 +8,10 @@ User=lckfb
 Group=video
 SupplementaryGroups=i2c
 RuntimeDirectory=tspi-cam
-RuntimeDirectoryMode=0775
+RuntimeDirectoryMode=2775
+RuntimeDirectoryPreserve=yes
 UMask=0007
-ExecStart=/usr/local/bin/tspi-cam daemon --idle-timeout 15 --socket /run/tspi-cam/daemon.sock
+ExecStart=/usr/local/bin/tspi-cam --socket /run/tspi-cam/daemon.sock daemon --idle-timeout 15
 Restart=on-failure
 RestartSec=2
 

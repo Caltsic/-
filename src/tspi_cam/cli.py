@@ -466,9 +466,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_d = sub.add_parser("daemon", help="Run warm Unix-socket camera daemon with automatic idle sleep")
     p_d.add_argument("--idle-timeout", type=float, default=15.0, help="Auto-close sensor after N idle seconds")
+    p_d.add_argument("--socket", default=argparse.SUPPRESS, help="Warm daemon Unix socket path")
     p_d.set_defaults(func=_cmd_daemon)
 
     p_ds = sub.add_parser("daemon-stop", help="Stop running warm camera daemon cleanly")
+    p_ds.add_argument("--socket", default=argparse.SUPPRESS, help="Warm daemon Unix socket path")
     p_ds.add_argument("--json", action="store_true")
     p_ds.set_defaults(func=_cmd_daemon_stop)
 

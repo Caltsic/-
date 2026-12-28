@@ -102,6 +102,19 @@ class TestVCMAndAutofocus(unittest.TestCase):
         self.assertEqual(tr.writes[-1], b"\x80\x00")
         self.assertTrue(vcm.powered_down)
 
+    def test_vcm_power_down_failure_clears_powered_down_flag(self) -> None:
+        from tspi_cam.exceptions import VCMError
+
+        tr = FakeI2CTransport(simulate_wake_requirement=False)
+        vcm = DW9714VCM(transport=tr, power_down_on_close=False, wake_delay_ms=0).open()
+        vcm.power_down()
+        self.assertTrue(vcm.powered_down)
+        with mock.patch.object(tr, "write", side_effect=VCMError("i2c bus error")):
+            with self.assertRaises(VCMError):
+                vcm.power_down()
+        self.assertFalse(vcm.powered_down)
+        vcm.close()
+
     def test_cdaf_converges_fast_with_early_stop_and_zero_copy_drain(self) -> None:
         true_peak = 275
         tr = FakeI2CTransport()
@@ -239,6 +252,12 @@ class TestDaemonConfigAndCLI(unittest.TestCase):
         self.assertEqual(cfg1.focus.mode, "manual")
         self.assertEqual(cfg1.focus.position, 860)
 
+        # Passing explicit focus_mode="auto" WITH focus_pos="macro" (e.g. MCP schema default)
+        # MUST switch to manual mode rather than silently ignoring focus_pos!
+        cfg3 = _config_from_params({"focus_mode": "auto", "focus_pos": "macro"}, base)
+        self.assertEqual(cfg3.focus.mode, "manual")
+        self.assertEqual(cfg3.focus.position, 860)
+
         # Next default request built from base must be completely clean
         cfg2 = _config_from_params({}, base)
         self.assertEqual(cfg2.zoom, 1.0)
@@ -254,6 +273,12 @@ class TestDaemonConfigAndCLI(unittest.TestCase):
         self.assertEqual(cfg.focus.mode, "manual")
         self.assertEqual(cfg.focus.position, 860)
         self.assertEqual((cfg.width, cfg.height), (1280, 720))
+
+        # Both global and subcommand --socket positions must work for daemon / daemon-stop
+        a1 = parser.parse_args(["--socket", "/run/tspi-cam/a.sock", "daemon", "--idle-timeout", "10"])
+        self.assertEqual(a1.socket, "/run/tspi-cam/a.sock")
+        a2 = parser.parse_args(["daemon", "--idle-timeout", "10", "--socket", "/run/tspi-cam/b.sock"])
+        self.assertEqual(a2.socket, "/run/tspi-cam/b.sock")
 
 
 class TestMCPProtocol(unittest.TestCase):

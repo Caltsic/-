@@ -68,7 +68,7 @@ def _config_from_params(params: dict[str, Any], base: CameraConfig | None = None
     raw_focus_pos = params.get("focus_pos", cfg.focus.position)
     resolved_focus_pos = resolve_focus_position(raw_focus_pos)
     focus_mode = params.get("focus_mode", cfg.focus.mode)
-    if raw_focus_pos is not None and "focus_mode" not in params and focus_mode == "auto":
+    if resolved_focus_pos is not None and focus_mode == "auto":
         focus_mode = "manual"
 
     focus = FocusConfig(
@@ -308,11 +308,7 @@ class CameraDaemon:
                 )
                 if self._cam.is_open:
                     self._last_activity = time.monotonic()
-                out = res.as_dict()
-                inline_meta = getattr(res, "_inline_meta", None)
-                if inline_meta:
-                    out.update(inline_meta)
-                return {"ok": True, "result": out}
+                return {"ok": True, "result": res.as_dict()}
 
             if method == "burst":
                 if not params.get("output_dir"):

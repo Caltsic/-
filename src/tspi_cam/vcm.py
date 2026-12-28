@@ -249,6 +249,8 @@ class DW9714VCM:
         If called before `open()`, opens a transient I2C transport, issues `PD=1`,
         and closes it cleanly rather than silently no-oping.
         """
+        self._powered_down = False
+        self._power_down_confirmed = False
         transient = self._transport is None
         transport = self._require_transport()
         try:

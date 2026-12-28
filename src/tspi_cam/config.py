@@ -448,15 +448,22 @@ class CaptureResult:
     frame_sequence: int | None = None
     frame_timestamp_sec: float | None = None
     base64_data: str | None = None
+    inline_image_mode: str | None = None
+    inline_image_mime: str | None = None
+    inline_image_bytes: int | None = None
 
     def as_dict(self) -> dict[str, Any]:
         d = asdict(self)
-        if d["base64_data"] is None:
-            del d["base64_data"]
-        if d["frame_sequence"] is None:
-            del d["frame_sequence"]
-        if d["frame_timestamp_sec"] is None:
-            del d["frame_timestamp_sec"]
+        for opt_key in (
+            "base64_data",
+            "frame_sequence",
+            "frame_timestamp_sec",
+            "inline_image_mode",
+            "inline_image_mime",
+            "inline_image_bytes",
+        ):
+            if d[opt_key] is None:
+                del d[opt_key]
         return d
 
 

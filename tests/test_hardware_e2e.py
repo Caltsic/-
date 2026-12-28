@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import signal
 import socket
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -21,6 +23,33 @@ from tspi_cam.encoder import probe_mp4_info
 from tspi_cam.vcm import DW9714VCM
 
 HAS_HARDWARE = Path("/dev/video-camera0").exists() or os.environ.get("TSPI_CAM_HARDWARE_TEST") == "1"
+
+
+def _jpeg_dimensions(data: bytes) -> tuple[int, int]:
+    """Parse JPEG SOF marker to extract actual encoded (width, height)."""
+    if not data.startswith(b"\xff\xd8"):
+        raise AssertionError("Not a JPEG stream")
+    i = 2
+    while i + 4 < len(data):
+        if data[i] != 0xFF:
+            i += 1
+            continue
+        while i < len(data) and data[i] == 0xFF:
+            i += 1
+        if i >= len(data):
+            break
+        marker = data[i]
+        i += 1
+        if marker in (0xD8, 0xD9, 0x01) or (0xD0 <= marker <= 0xD7):
+            continue
+        if i + 2 > len(data):
+            break
+        seg_len = struct.unpack(">H", data[i : i + 2])[0]
+        if marker in (0xC0, 0xC1, 0xC2) and i + 7 <= len(data):
+            h, w = struct.unpack(">HH", data[i + 3 : i + 7])
+            return int(w), int(h)
+        i += seg_len
+    raise AssertionError("JPEG SOF marker not found")
 
 
 def _read_vcm_hw_state() -> tuple[int, bool]:
@@ -331,9 +360,11 @@ class TestHardwareE2E(unittest.TestCase):
                                 "arguments": {
                                     "output_path": out_4k,
                                     "resolution": "4k",
+                                    "rotation": 90,
                                     "focus_mode": "off",
                                     "return_image": True,
                                     "max_inline_bytes": 150000,
+                                    "inline_max_width": 1280,
                                 },
                             },
                         }
@@ -357,10 +388,15 @@ class TestHardwareE2E(unittest.TestCase):
 
             cap_blocks = lines[3]["result"]["content"]
             cap_meta = json.loads(cap_blocks[0]["text"])
-            self.assertEqual((cap_meta["width"], cap_meta["height"]), (3840, 2160))
+            self.assertEqual((cap_meta["width"], cap_meta["height"]), (2160, 3840))
             self.assertEqual(cap_meta["sensor_power_after"], "suspended")
+            self.assertEqual(cap_meta["inline_image_mode"], "preview_downscaled")
             self.assertTrue(Path(out_4k).exists())
+            self.assertEqual(_jpeg_dimensions(Path(out_4k).read_bytes()), (2160, 3840))
             self.assertLessEqual(cap_meta["inline_image_bytes"], 150000)
+            # Decoded inline preview MUST preserve 9:16 portrait aspect (720x1280), never squashed!
+            preview_bytes = base64.b64decode(cap_blocks[1]["data"])
+            self.assertEqual(_jpeg_dimensions(preview_bytes), (720, 1280))
 
 
 if __name__ == "__main__":

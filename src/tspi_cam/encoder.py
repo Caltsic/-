@@ -548,27 +548,67 @@ def record_hardware_video(
         return size_bytes
 
 
+MAX_MOOV_BYTES = 64 * 1024 * 1024
+
+
 def probe_mp4_info(path: str | Path) -> dict[str, Any]:
-    """Pure-Python ISO BMFF/MP4 box parser returning video duration, frame_count, fps, width, height."""
-    data = Path(path).read_bytes()
+    """Streaming pure-Python ISO BMFF/MP4 box parser returning video duration, fps, width, height.
+
+    Seeks past top-level `mdat` payload boxes without loading video data into memory,
+    reading only the `moov` metadata box (capped at `MAX_MOOV_BYTES`). Supports both
+    standard 32-bit box sizes and 64-bit extended (`size == 1`) headers.
+    """
+    moov_data: bytes | None = None
+    with Path(path).open("rb") as fh:
+        fh.seek(0, os.SEEK_END)
+        file_size = fh.tell()
+        pos = 0
+        while pos + 8 <= file_size:
+            fh.seek(pos)
+            header = fh.read(8)
+            if len(header) < 8:
+                break
+            size, box_type = struct.unpack(">I4s", header)
+            hdr = 8
+            if size == 1:
+                ext = fh.read(8)
+                if len(ext) < 8:
+                    break
+                size = struct.unpack(">Q", ext)[0]
+                hdr = 16
+            elif size == 0:
+                size = file_size - pos
+            if size < hdr or pos + size > file_size:
+                break
+            if box_type == b"moov":
+                payload_len = size - hdr
+                if payload_len <= MAX_MOOV_BYTES:
+                    moov_data = fh.read(payload_len)
+                break
+            pos += size
+
+    if not moov_data:
+        return {}
+
+    data = moov_data
     info: dict[str, Any] = {}
 
     def _iter_boxes(start: int, end: int) -> Iterator[tuple[bytes, int, int]]:
-        pos = start
-        while pos + 8 <= end:
-            size, box_type = struct.unpack(">I4s", data[pos : pos + 8])
+        p = start
+        while p + 8 <= end:
+            size, box_type = struct.unpack(">I4s", data[p : p + 8])
             hdr = 8
             if size == 1:
-                if pos + 16 > end:
+                if p + 16 > end:
                     break
-                size = struct.unpack(">Q", data[pos + 8 : pos + 16])[0]
+                size = struct.unpack(">Q", data[p + 8 : p + 16])[0]
                 hdr = 16
             elif size == 0:
-                size = end - pos
-            if size < hdr or pos + size > end:
+                size = end - p
+            if size < hdr or p + size > end:
                 break
-            yield box_type, pos + hdr, pos + size
-            pos += size
+            yield box_type, p + hdr, p + size
+            p += size
 
     def _walk_trak(start: int, end: int) -> None:
         timescale = 0
@@ -628,11 +668,9 @@ def probe_mp4_info(path: str | Path) -> dict[str, Any]:
                 }
             )
 
-    for btype, cs, ce in _iter_boxes(0, len(data)):
-        if btype == b"moov":
-            for sub_type, scs, sce in _iter_boxes(cs, ce):
-                if sub_type == b"trak":
-                    _walk_trak(scs, sce)
+    for sub_type, scs, sce in _iter_boxes(0, len(data)):
+        if sub_type == b"trak":
+            _walk_trak(scs, sce)
     return info
 
 
@@ -650,6 +688,10 @@ def _atomic_write(target: Path, data: bytes) -> None:
             tmp_path = Path(fh.name)
             fh.write(data)
             fh.flush()
+        try:
+            os.chmod(tmp_path, 0o644)
+        except OSError:
+            pass
         os.replace(tmp_path, target)
         tmp_path = None
     finally:
@@ -661,8 +703,12 @@ def _atomic_write(target: Path, data: bytes) -> None:
 
 
 def _atomic_move_file(src: Path, dst: Path) -> None:
-    """Atomically move `src` to `dst`, handling cross-filesystem EXDEV cleanly."""
+    """Atomically move `src` to `dst`, setting readable permissions and handling cross-fs EXDEV."""
     dst.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(src, 0o644)
+    except OSError:
+        pass
     try:
         os.replace(src, dst)
         return
@@ -681,6 +727,10 @@ def _atomic_move_file(src: Path, dst: Path) -> None:
         ) as fh:
             tmp_dst = Path(fh.name)
         shutil.copyfile(src, tmp_dst)
+        try:
+            os.chmod(tmp_dst, 0o644)
+        except OSError:
+            pass
         os.replace(tmp_dst, dst)
         tmp_dst = None
     finally:

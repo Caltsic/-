@@ -30,7 +30,13 @@ def _mp4_box(box_type: bytes, payload: bytes) -> bytes:
     return struct.pack(">I4s", 8 + len(payload), box_type) + payload
 
 
-def _build_synthetic_mp4(width: int, height: int, fps: int, frames: int) -> bytes:
+def _mp4_box64(box_type: bytes, payload: bytes) -> bytes:
+    return struct.pack(">I4sQ", 1, box_type, 16 + len(payload)) + payload
+
+
+def _build_synthetic_mp4(
+    width: int, height: int, fps: int, frames: int, *, include_64bit_mdat: bool = False
+) -> bytes:
     timescale = fps * 1000
     delta = 1000
     dur = frames * delta
@@ -45,7 +51,8 @@ def _build_synthetic_mp4(width: int, height: int, fps: int, frames: int) -> byte
     mdia = _mp4_box(b"mdhd", bytes(mdhd)) + _mp4_box(b"hdlr", hdlr) + _mp4_box(b"minf", minf)
     trak = _mp4_box(b"tkhd", bytes(tkhd)) + _mp4_box(b"mdia", mdia)
     moov = _mp4_box(b"trak", trak)
-    return _mp4_box(b"ftyp", b"isom\x00\x00\x02\x00isom") + _mp4_box(b"moov", moov)
+    mdat = _mp4_box64(b"mdat", b"\x00" * 4096) if include_64bit_mdat else _mp4_box(b"mdat", b"\x00" * 256)
+    return _mp4_box(b"ftyp", b"isom\x00\x00\x02\x00isom") + mdat + _mp4_box(b"moov", moov)
 
 
 class TestResolutionAndCropMath(unittest.TestCase):
@@ -184,13 +191,23 @@ class TestResolutionAndCropMath(unittest.TestCase):
     def test_mp4_probe_and_atomic_write_special_paths(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             mp4 = Path(td) / "my clip ! (1).mp4"
-            _atomic_write(mp4, _build_synthetic_mp4(1280, 720, 15, 30))
+            _atomic_write(mp4, _build_synthetic_mp4(1280, 720, 15, 30, include_64bit_mdat=True))
             info = probe_mp4_info(mp4)
             self.assertEqual(info["width"], 1280)
             self.assertEqual(info["height"], 720)
             self.assertEqual(info["frame_count"], 30)
             self.assertAlmostEqual(info["duration_sec"], 2.0, delta=0.05)
             self.assertAlmostEqual(info["fps"], 15.0, delta=0.1)
+
+    def test_preview_dimensions_preserve_post_rotation_aspect(self) -> None:
+        from tspi_cam.camera import IMX415Camera
+
+        self.assertEqual(IMX415Camera.compute_preview_dimensions(3840, 2160, 0, 1280), (1280, 720))
+        self.assertEqual(IMX415Camera.compute_preview_dimensions(3840, 2160, 180, 1280), (1280, 720))
+        self.assertEqual(IMX415Camera.compute_preview_dimensions(3840, 2160, 90, 1280), (720, 1280))
+        self.assertEqual(IMX415Camera.compute_preview_dimensions(3840, 2160, 270, 1280), (720, 1280))
+        self.assertIsNone(IMX415Camera.compute_preview_dimensions(1280, 720, 0, 1280))
+        self.assertIsNone(IMX415Camera.compute_preview_dimensions(1280, 720, 90, 1280))
 
     def test_record_hardware_video_rejects_unsafe_device(self) -> None:
         with tempfile.TemporaryDirectory() as td:

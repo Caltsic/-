@@ -309,7 +309,13 @@ def _execute_tool(name: str, args: dict[str, Any], socket_path: str | None = Non
         keep_warm = bool(args.get("keep_warm", False))
 
         if use_daemon:
+            focus_pos = resolve_focus_position(args.get("focus_pos"))
+            focus_mode = str(args.get("focus_mode", "auto"))
+            if focus_pos is not None and focus_mode == "auto":
+                focus_mode = "manual"
             params = dict(args)
+            params["focus_mode"] = focus_mode
+            params["focus_pos"] = focus_pos
             params["output_path"] = out_path
             params["include_base64"] = return_image
             params["max_inline_bytes"] = max_inline_bytes
@@ -328,9 +334,6 @@ def _execute_tool(name: str, args: dict[str, Any], socket_path: str | None = Non
                 close_after=True,
             )
             res_dict = res.as_dict()
-            inline_meta = getattr(res, "_inline_meta", None)
-            if inline_meta:
-                res_dict.update(inline_meta)
 
         b64 = res_dict.pop("base64_data", None)
         inline_mime = res_dict.get("inline_image_mime")
@@ -371,9 +374,15 @@ def _execute_tool(name: str, args: dict[str, Any], socket_path: str | None = Non
         keep_warm = bool(args.get("keep_warm", False))
 
         if use_daemon:
+            focus_pos = resolve_focus_position(args.get("focus_pos"))
+            focus_mode = str(args.get("focus_mode", "auto"))
+            if focus_pos is not None and focus_mode == "auto":
+                focus_mode = "manual"
             params = dict(args)
             params.update(
                 {
+                    "focus_mode": focus_mode,
+                    "focus_pos": focus_pos,
                     "output_dir": out_dir,
                     "count": count,
                     "interval_ms": interval_ms,

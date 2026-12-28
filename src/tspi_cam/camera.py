@@ -417,6 +417,30 @@ class IMX415Camera:
     # ---- Capture & Recording ----
 
     @staticmethod
+    def compute_preview_dimensions(
+        width: int,
+        height: int,
+        rotation: Rotation,
+        max_edge: int = 1280,
+    ) -> tuple[int, int] | None:
+        """Compute post-rotation aspect-preserving preview dimensions aligned to ISP_STEP.
+
+        Both `mppjpegenc` and `videoflip -> videoscale` apply `width`/`height` in
+        post-rotation coordinates, so 3840x2160 rotated 90 deg scales to 720x1280.
+        Returns None when the post-rotation frame already fits within `max_edge`.
+        """
+        eff_max = max(320, int(max_edge))
+        out_w = width if rotation in (0, 180) else height
+        out_h = height if rotation in (0, 180) else width
+        longest = max(out_w, out_h)
+        if longest <= eff_max:
+            return None
+        scale = eff_max / float(longest)
+        tw = max(64, align_nearest(int(round(out_w * scale)), ISP_STEP))
+        th = max(64, align_nearest(int(round(out_h * scale)), ISP_STEP))
+        return tw, th
+
+    @staticmethod
     def _encode_inline_preview(
         frame: RawFrame,
         rotation: Rotation,
@@ -424,13 +448,10 @@ class IMX415Camera:
         quality: int = 78,
     ) -> bytes:
         """Generate a hardware-downscaled JPEG preview from the live NV12 frame for LLM agents."""
-        eff_max = max(320, int(max_width))
-        if frame.width <= eff_max:
-            tw, th = None, None
-        else:
-            scale = eff_max / float(frame.width)
-            tw = max(64, align_nearest(int(round(frame.width * scale)), ISP_STEP))
-            th = max(64, align_nearest(int(round(frame.height * scale)), ISP_STEP))
+        dims = IMX415Camera.compute_preview_dimensions(
+            frame.width, frame.height, rotation=rotation, max_edge=max_width
+        )
+        tw, th = dims if dims is not None else (None, None)
         return encode_nv12_frame(
             nv12_data=frame.data,
             width=frame.width,
@@ -565,7 +586,7 @@ class IMX415Camera:
             elapsed_ms = (time.monotonic() - t0) * 1000.0
 
             b64 = base64.b64encode(inline_bytes).decode("ascii") if inline_bytes is not None else None
-            result = CaptureResult(
+            return CaptureResult(
                 path=str(Path(output_path).resolve()) if output_path is not None else None,
                 width=frame.width if rot in (0, 180) else frame.height,
                 height=frame.height if rot in (0, 180) else frame.width,
@@ -584,15 +605,12 @@ class IMX415Camera:
                 frame_sequence=frame.sequence,
                 frame_timestamp_sec=round(frame.timestamp_sec, 6),
                 base64_data=b64,
+                inline_image_mode=inline_mode,
+                inline_image_mime=inline_mime,
+                inline_image_bytes=(len(inline_bytes) if inline_bytes is not None else 0)
+                if inline_mode is not None
+                else None,
             )
-            # Attach optional inline preview metadata for MCP / daemon callers
-            if inline_mode is not None:
-                result._inline_meta = {  # type: ignore[attr-defined]
-                    "inline_image_mode": inline_mode,
-                    "inline_image_mime": inline_mime,
-                    "inline_image_bytes": len(inline_bytes) if inline_bytes is not None else 0,
-                }
-            return result
         except BaseException:
             if opened_here or close_after:
                 self.close()
