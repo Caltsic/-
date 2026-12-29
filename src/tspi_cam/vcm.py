@@ -12,7 +12,6 @@ Empirical hardware notes (verified on TaishanPi 3M RK3576 IMX415 module @ i2c-5 
 
 from __future__ import annotations
 
-import errno
 try:
     import fcntl
 except ImportError:  # pragma: no cover - non-POSIX host (unit test import only)
@@ -116,15 +115,19 @@ class VCMState:
     slew_code: int
 
 
+def _vcm_marker_candidates(bus: int, addr: int) -> tuple[Path, Path]:
+    fname = f"vcm_i2c{int(bus)}_{int(addr):02x}.state"
+    return (DEFAULT_RUNTIME_DIR / fname, Path("/tmp") / f"tspi-{fname}")
+
+
 def _vcm_marker_path(bus: int, addr: int) -> Path:
     """Resolve cross-user runtime state file recording last confirmed DW9714 PD=1 write."""
-    fname = f"vcm_i2c{int(bus)}_{int(addr):02x}.state"
-    preferred = DEFAULT_RUNTIME_DIR / fname
+    preferred, fallback = _vcm_marker_candidates(bus, addr)
     if preferred.exists() and os.access(preferred, os.R_OK | os.W_OK):
         return preferred
     if DEFAULT_RUNTIME_DIR.is_dir() and os.access(DEFAULT_RUNTIME_DIR, os.W_OK | os.X_OK):
         return preferred
-    return Path("/tmp") / f"tspi-{fname}"
+    return fallback
 
 
 def write_vcm_power_marker(bus: int, addr: int, powered_down: bool) -> None:
@@ -217,10 +220,7 @@ def read_vcm_power_marker(bus: int, addr: int) -> bool | None:
     if os.name != "posix":
         return None
     newest: tuple[int, bool] | None = None
-    for candidate in (
-        DEFAULT_RUNTIME_DIR / f"vcm_i2c{int(bus)}_{int(addr):02x}.state",
-        Path("/tmp") / f"tspi-vcm_i2c{int(bus)}_{int(addr):02x}.state",
-    ):
+    for candidate in _vcm_marker_candidates(bus, addr):
         entry = _read_regular_marker_file(candidate)
         if entry is not None and (newest is None or entry[0] > newest[0]):
             newest = entry

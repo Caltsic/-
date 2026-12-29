@@ -926,6 +926,7 @@ class TestMCPProtocol(unittest.TestCase):
             )
             self.assertTrue(sess.is_open)
             # Trigger active timer callback immediately while remaining > 0.05 -> must re-arm
+            sess._last_activity = time.monotonic()
             sess._on_idle_timeout(sess._timer_gen)
             self.assertTrue(sess.is_open)
             time.sleep(0.25)

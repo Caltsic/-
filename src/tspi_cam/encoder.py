@@ -23,6 +23,7 @@ import contextlib
 import ctypes
 import errno
 import functools
+import math
 import os
 import re
 import shutil
@@ -34,7 +35,7 @@ import threading
 from pathlib import Path
 from typing import Any, Iterator
 
-from .config import CropRect, ImageFormat, Rotation, VideoCodec
+from .config import CropRect, ImageFormat, Rotation, VideoCodec, atomic_write_bytes
 from .exceptions import EncoderError
 from .v4l2_native import set_video_crop
 
@@ -197,6 +198,43 @@ def _rotation_to_videoflip(rotation: Rotation) -> str | None:
     }.get(rotation)
 
 
+def _scale_plan(
+    width: int,
+    height: int,
+    target_dims: tuple[int, int] | None,
+    rotation: Rotation,
+) -> tuple[tuple[int, int] | None, tuple[int, int] | None]:
+    """Return `(pre_flip_dims, post_flip_dims)` so downscaling runs before `videoflip`."""
+    if target_dims is None:
+        return None, None
+    tw, th = target_dims
+    if tw * th <= width * height:
+        pre = (th, tw) if rotation in (90, 270) else (tw, th)
+        return pre, None
+    return None, (tw, th)
+
+
+def _append_gi_scale(Gst: Any, chain: list[Any], dims: tuple[int, int]) -> bool:
+    vs = Gst.ElementFactory.make("videoscale", "scale")
+    cf = Gst.ElementFactory.make("capsfilter", "scaps")
+    if vs is None or cf is None:
+        return False
+    cf.set_property("caps", Gst.Caps.from_string(f"video/x-raw,width={dims[0]},height={dims[1]}"))
+    chain.extend([vs, cf])
+    return True
+
+
+def _append_gi_flip(Gst: Any, chain: list[Any], flip_method: str | None) -> bool:
+    if not flip_method:
+        return True
+    vf = Gst.ElementFactory.make("videoflip", "flip")
+    if vf is None:
+        return False
+    vf.set_property("method", flip_method)
+    chain.append(vf)
+    return True
+
+
 def _safe_gst_tmpdir(prefix: str) -> tempfile.TemporaryDirectory[str]:
     """Create a temp directory whose path is guaranteed free of spaces/GStreamer metacharacters."""
     base = "/tmp" if os.name == "posix" and Path("/tmp").is_dir() else None
@@ -288,11 +326,9 @@ def _encode_nv12_via_gi(
                             enc.set_property("q-factor", qfactor)
                         if rotation and "rotation" in props:
                             enc.set_property("rotation", int(rotation))
-                        elif flip_method:
-                            vf = Gst.ElementFactory.make("videoflip", "flip")
-                            if vf is not None:
-                                vf.set_property("method", flip_method)
-                                chain.append(vf)
+                        elif flip_method and not _append_gi_flip(Gst, chain, flip_method):
+                            last_err = "Failed to create videoflip for mppjpegenc"
+                            continue
                         if target_dims is not None:
                             if "width" in props and "height" in props:
                                 enc.set_property("width", target_dims[0])
@@ -302,42 +338,16 @@ def _encode_nv12_via_gi(
                                 continue
                         chain.append(enc)
                     elif enc_kind == "jpegenc":
-                        tw, th = target_dims if target_dims is not None else (0, 0)
-                        scale_before_flip = bool(tw and th and (tw * th <= width * height))
-                        if scale_before_flip:
-                            pre_w, pre_h = (th, tw) if rotation in (90, 270) else (tw, th)
-                            vs = Gst.ElementFactory.make("videoscale", "scale")
-                            cf = Gst.ElementFactory.make("capsfilter", "scaps")
-                            if vs is None or cf is None:
-                                last_err = "Failed to create videoscale/capsfilter for jpegenc downscale"
-                                continue
-                            cf.set_property(
-                                "caps",
-                                Gst.Caps.from_string(
-                                    f"video/x-raw,width={pre_w},height={pre_h}"
-                                ),
-                            )
-                            chain.extend([vs, cf])
-                        if flip_method:
-                            vf = Gst.ElementFactory.make("videoflip", "flip")
-                            if vf is None:
-                                last_err = "Failed to create videoflip for jpegenc"
-                                continue
-                            vf.set_property("method", flip_method)
-                            chain.append(vf)
-                        if tw and th and not scale_before_flip:
-                            vs = Gst.ElementFactory.make("videoscale", "scale")
-                            cf = Gst.ElementFactory.make("capsfilter", "scaps")
-                            if vs is None or cf is None:
-                                last_err = "Failed to create videoscale/capsfilter for jpegenc upscale"
-                                continue
-                            cf.set_property(
-                                "caps",
-                                Gst.Caps.from_string(
-                                    f"video/x-raw,width={tw},height={th}"
-                                ),
-                            )
-                            chain.extend([vs, cf])
+                        pre_dims, post_dims = _scale_plan(width, height, target_dims, rotation)
+                        if pre_dims is not None and not _append_gi_scale(Gst, chain, pre_dims):
+                            last_err = "Failed to create videoscale/capsfilter for jpegenc downscale"
+                            continue
+                        if not _append_gi_flip(Gst, chain, flip_method):
+                            last_err = "Failed to create videoflip for jpegenc"
+                            continue
+                        if post_dims is not None and not _append_gi_scale(Gst, chain, post_dims):
+                            last_err = "Failed to create videoscale/capsfilter for jpegenc upscale"
+                            continue
                         vc = Gst.ElementFactory.make("videoconvert", "vc")
                         enc = Gst.ElementFactory.make("jpegenc", "enc")
                         if vc is None or enc is None:
@@ -346,12 +356,8 @@ def _encode_nv12_via_gi(
                         enc.set_property("quality", max(1, min(100, int(jpeg_quality))))
                         chain.extend([vc, enc])
                     else:  # pngenc
-                        if flip_method:
-                            vf = Gst.ElementFactory.make("videoflip", "flip")
-                            if vf is None:
-                                continue
-                            vf.set_property("method", flip_method)
-                            chain.append(vf)
+                        if not _append_gi_flip(Gst, chain, flip_method):
+                            continue
                         vc = Gst.ElementFactory.make("videoconvert", "vc")
                         enc = Gst.ElementFactory.make("pngenc", "enc")
                         if vc is None or enc is None:
@@ -486,26 +492,28 @@ def encode_nv12_frame(
                         mpp_args.extend([f"width={target_dims[0]}", f"height={target_dims[1]}"])
                     pipe += mpp_args
                 else:
-                    tw, th = target_dims if (fmt == "jpeg" and target_dims is not None) else (0, 0)
-                    scale_before_flip = bool(tw and th and (tw * th <= width * height))
-                    if scale_before_flip:
-                        pre_w, pre_h = (th, tw) if rotation in (90, 270) else (tw, th)
+                    pre_dims, post_dims = (
+                        _scale_plan(width, height, target_dims, rotation)
+                        if fmt == "jpeg"
+                        else (None, None)
+                    )
+                    if pre_dims is not None:
                         pipe += [
                             "!",
                             "videoscale",
                             "!",
-                            f"video/x-raw,width={pre_w},height={pre_h}",
+                            f"video/x-raw,width={pre_dims[0]},height={pre_dims[1]}",
                         ]
                     if flip_method:
                         pipe += ["!", "videoflip", f"method={flip_method}"]
+                    if post_dims is not None:
+                        pipe += [
+                            "!",
+                            "videoscale",
+                            "!",
+                            f"video/x-raw,width={post_dims[0]},height={post_dims[1]}",
+                        ]
                     if fmt == "jpeg":
-                        if tw and th and not scale_before_flip:
-                            pipe += [
-                                "!",
-                                "videoscale",
-                                "!",
-                                f"video/x-raw,width={tw},height={th}",
-                            ]
                         pipe += ["!", "videoconvert", "!", "jpegenc", f"quality={q_sw}"]
                     else:
                         pipe += ["!", "videoconvert", "!", "pngenc"]
@@ -557,8 +565,10 @@ def record_hardware_video(
     """
     if not shutil.which("gst-launch-1.0"):
         raise EncoderError("gst-launch-1.0 not found; cannot record video.")
-    if duration_sec <= 0:
-        raise ValueError("duration_sec must be > 0")
+    if isinstance(duration_sec, bool) or not math.isfinite(float(duration_sec)) or float(duration_sec) <= 0:
+        raise ValueError(f"duration_sec must be a finite number > 0, got {duration_sec!r}")
+    if isinstance(fps, bool) or not math.isfinite(float(fps)) or float(fps) <= 0:
+        raise ValueError(f"fps must be a finite number > 0, got {fps!r}")
     if not _VIDEO_DEV_RE.match(video_device) or ".." in video_device:
         raise EncoderError(f"Unsafe V4L2 device path rejected: {video_device!r}")
 
@@ -751,31 +761,7 @@ def probe_mp4_info(path: str | Path) -> dict[str, Any]:
 
 
 def _atomic_write(target: Path, data: bytes) -> None:
-    target.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="wb",
-            dir=str(target.parent),
-            prefix=f".{target.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as fh:
-            tmp_path = Path(fh.name)
-            fh.write(data)
-            fh.flush()
-        try:
-            os.chmod(tmp_path, 0o644)
-        except OSError:
-            pass
-        os.replace(tmp_path, target)
-        tmp_path = None
-    finally:
-        if tmp_path is not None and tmp_path.exists():
-            try:
-                tmp_path.unlink()
-            except OSError:
-                pass
+    atomic_write_bytes(target, data, mode=0o644)
 
 
 def _atomic_move_file(src: Path, dst: Path) -> None:

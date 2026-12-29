@@ -167,8 +167,11 @@
     const vcm = st.vcm_state;
     const vcmPill = $("vcm-pill");
     if (vcm && typeof vcm.position === "number") {
-      $("vcm-value").textContent = `POS ${String(vcm.position).padStart(4, "0")}${vcm.moving ? " MOV" : ""}`;
-      vcmPill.className = `pill ${vcm.position === 0 && !vcm.moving ? "ok" : "warn"}`;
+      const isPd = vcm.power_down === true || (vcm.power_down === undefined && vcm.position === 0 && !vcm.moving);
+      $("vcm-value").textContent = isPd
+        ? "PD · 0mA"
+        : `POS ${String(vcm.position).padStart(4, "0")}${vcm.moving ? " MOV" : ""}`;
+      vcmPill.className = `pill ${isPd ? "ok" : "warn"}`;
     } else {
       $("vcm-value").textContent = topo.vcm_addr_hex ? topo.vcm_addr_hex : "N/A";
       vcmPill.className = "pill";
@@ -411,11 +414,14 @@
     }, 120);
   }
 
+  function clearLivePreviewView() {
+    if (!state.previewActive) return;
+    $("vf-image").removeAttribute("src");
+    syncPreviewUI(false);
+  }
+
   async function doSnap() {
-    if (state.previewActive) {
-      syncPreviewUI(false);
-      $("vf-image").removeAttribute("src");
-    }
+    clearLivePreviewView();
     setBusy(true, `按需唤醒拍照 (${state.resolution.toUpperCase()})...`);
     try {
       const res = await api("POST", "/api/capture", collectParams(false));
@@ -463,10 +469,7 @@
   }
 
   async function doBurst() {
-    if (state.previewActive) {
-      syncPreviewUI(false);
-      $("vf-image").removeAttribute("src");
-    }
+    clearLivePreviewView();
     setBusy(true, "三连拍中（单次唤醒连续抓取）...");
     try {
       const params = { ...collectParams(false), count: 3, interval_ms: 150 };
@@ -491,10 +494,7 @@
   }
 
   async function doVideo() {
-    if (state.previewActive) {
-      syncPreviewUI(false);
-      $("vf-image").removeAttribute("src");
-    }
+    clearLivePreviewView();
     setBusy(true, `硬件 ${state.codec.toUpperCase()} 录像 ${state.durationSec}s @ ${state.fps}fps...`);
     try {
       const params = {
@@ -520,10 +520,7 @@
   }
 
   async function doPowerOff() {
-    if (state.previewActive) {
-      $("vf-image").removeAttribute("src");
-      syncPreviewUI(false);
-    }
+    clearLivePreviewView();
     setBusy(true, "强制休眠断电中...");
     try {
       const res = await api("POST", "/api/off", {});

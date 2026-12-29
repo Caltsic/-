@@ -3,16 +3,23 @@
 from __future__ import annotations
 
 import time
-from typing import Callable
+from typing import Any, Callable
 
 from .config import FocusConfig, FocusResult, VCM_MAX_POS, VCM_MIN_POS
 from .v4l2_native import RawFrame
 from .vcm import DW9714VCM
 
+_np: Any
 try:
-    import numpy as _np  # type: ignore
+    import numpy as _np  # type: ignore[no-redef]
 except ImportError:  # pragma: no cover - optional acceleration
     _np = None
+
+
+def _norm_score(sharp: float, luma: float) -> float:
+    """Luma-normalized Tenengrad score: immune to minor AE/gain drift during sweep."""
+    denom = max(luma, 10.0)
+    return sharp / (denom * denom)
 
 
 def evaluate_luma_metrics(
@@ -77,6 +84,83 @@ def evaluate_luma_metrics(
     return val_sum / cnt, grad_sum / cnt
 
 
+def _stabilize_large_downward_return(
+    frame: RawFrame,
+    *,
+    jump: int,
+    roi: tuple[float, float, float, float],
+    grab_frame: Callable[[], RawFrame],
+    flush_stale: Callable[[], int] | None,
+) -> RawFrame:
+    """Wait until normalized sharpness stabilizes after a large spring-driven downward jump."""
+    lu, sh = evaluate_luma_metrics(frame.data, frame.width, frame.height, frame.bytesperline, roi=roi)
+    if lu < 20.0:
+        return frame
+    anchor_sc = _norm_score(sh, lu)
+    deadline = time.monotonic() + (0.36 if jump >= 500 else 0.14)
+    stable_hits = 0
+    for _ in range(10):
+        if time.monotonic() >= deadline:
+            break
+        if flush_stale is not None:
+            flush_stale()
+        nxt = grab_frame()
+        n_lu, n_sh = evaluate_luma_metrics(nxt.data, nxt.width, nxt.height, nxt.bytesperline, roi=roi)
+        nxt_sc = _norm_score(n_sh, n_lu)
+        frame = nxt
+        ref = max(anchor_sc, nxt_sc, 1e-9)
+        if abs(nxt_sc - anchor_sc) <= ref * 0.04:
+            stable_hits += 1
+            if stable_hits >= 2:
+                break
+        else:
+            stable_hits = 0
+            anchor_sc = nxt_sc
+    return frame
+
+
+def _await_lock_convergence(
+    final_score: float,
+    final_luma: float,
+    final_sharp: float,
+    *,
+    best_score: float,
+    roi: tuple[float, float, float, float],
+    grab_frame: Callable[[], RawFrame],
+    flush_stale: Callable[[], int] | None,
+) -> tuple[float, float, float]:
+    """Monitor viscous return settling after lock-on using a non-ratcheting plateau reference."""
+    settle_deadline = time.monotonic() + 0.55
+    plateau_ref = final_score
+    stagnant = 0
+    for check_idx in range(16):
+        if time.monotonic() >= settle_deadline:
+            break
+        if flush_stale is not None:
+            flush_stale()
+        verify_frame = grab_frame()
+        verify_luma, verify_sharp = evaluate_luma_metrics(
+            verify_frame.data,
+            verify_frame.width,
+            verify_frame.height,
+            verify_frame.bytesperline,
+            roi=roi,
+        )
+        verify_score = _norm_score(verify_sharp, verify_luma)
+        if verify_score > final_score:
+            final_score, final_luma, final_sharp = verify_score, verify_luma, verify_sharp
+        if final_score >= best_score * 0.90:
+            break
+        if check_idx >= 3 and verify_score <= plateau_ref * 1.015:
+            stagnant += 1
+            if stagnant >= 3:
+                break
+        else:
+            stagnant = 0
+            plateau_ref = max(plateau_ref, verify_score)
+    return final_score, final_luma, final_sharp
+
+
 def run_cdaf_autofocus(
     vcm: DW9714VCM,
     grab_frame: Callable[[], RawFrame],
@@ -85,17 +169,16 @@ def run_cdaf_autofocus(
     discard_frame: Callable[[], object] | None = None,
     flush_stale: Callable[[], int] | None = None,
 ) -> FocusResult:
-    """Fast two-stage (early-stopping coarse + local bidirectional fine) CDAF on an active stream.
+    """Fast two-stage (early-stopping coarse + unidirectional upward fine) CDAF on an active stream.
 
-    Improvements over naive full sweep:
-      1. Polls DW9714 hardware moving bit (`0x40`) + jump-proportional mechanical damping.
+    Key properties:
+      1. Polls DW9714 hardware moving bit (`0x40`) + asymmetric upward/downward mechanical settling.
       2. Flushes already-queued V4L2 DONE buffers (`flush_stale`) and uses zero-copy
          `discard_frame` for in-flight ISP frames (avoiding multi-MB memcpy per step).
-      3. Stops coarse sweep early once sharpness drops strictly below peak for
-         `early_stop_drops` consecutive steps — slashing latency and eliminating
-         huge 800+ DAC step jump-backs.
-      4. Performs a final lock-on verification frame check to guarantee final sharpness
-         matches the discovered peak.
+      3. Stops coarse and fine sweeps early once normalized sharpness drops strictly below peak
+         for `early_stop_drops` consecutive steps.
+      4. Performs a final luma-normalized lock-on convergence check to absorb heavy-barrel
+         spring return creep.
     """
     t0 = time.monotonic()
     cfg = focus_cfg.validated()
@@ -113,11 +196,6 @@ def run_cdaf_autofocus(
     evaluated: dict[int, tuple[float, float]] = {}
     last_pos = vcm.position
 
-    def _norm_score(sharp: float, luma: float) -> float:
-        """Luma-normalized Tenengrad score: immune to minor AE/gain drift during sweep."""
-        denom = max(luma, 10.0)
-        return sharp / (denom * denom)
-
     def _move_and_capture(
         pos: int,
         extra_settle_ms: int = 0,
@@ -130,12 +208,9 @@ def run_cdaf_autofocus(
         jump = abs(delta)
         # Asymmetric VCM mechanics: upward moves are coil-driven and fast; downward moves
         # rely solely on the return spring against heavy-barrel viscous damping (tau ~ 250ms).
-        if delta < 0:
-            if jump > 100:
-                wait_ms = max(settle_ms, min(340, int(jump * 0.38))) + extra_settle_ms
-            else:
-                wait_ms = settle_ms + extra_settle_ms
-        elif jump > 250:
+        if delta < 0 and jump > 100:
+            wait_ms = max(settle_ms, min(340, int(jump * 0.38))) + extra_settle_ms
+        elif delta > 0 and jump > 250:
             wait_ms = max(settle_ms, 25) + extra_settle_ms
         else:
             wait_ms = settle_ms + extra_settle_ms
@@ -146,7 +221,6 @@ def run_cdaf_autofocus(
         if flush_stale is not None:
             flush_stale()
 
-        # Drain in-flight ISP frames (1-2 frames already exposed before/during lens arrival)
         in_flight = (settle_frames + extra_drain) if flush_stale is not None else max(settle_frames, 3) + extra_drain
         if delta < 0 and jump > 200:
             in_flight += 1
@@ -162,37 +236,14 @@ def run_cdaf_autofocus(
             assert frame_opt is not None
             frame = frame_opt
 
-        # For large downward spring returns (e.g. warm macro 860 -> 0 or Stage 2 return),
-        # wait until frame-to-frame normalized sharpness stabilizes relative to a frozen
-        # anchor so mid-flight blurry frames never poison `evaluated[pos]`.
         if stabilize_large_down and delta < 0 and jump >= 250:
-            lu, sh = evaluate_luma_metrics(
-                frame.data, frame.width, frame.height, frame.bytesperline, roi=cfg.roi
+            frame = _stabilize_large_downward_return(
+                frame,
+                jump=jump,
+                roi=cfg.roi,
+                grab_frame=grab_frame,
+                flush_stale=flush_stale,
             )
-            if lu >= 20.0:
-                anchor_sc = _norm_score(sh, lu)
-                max_extra_s = 0.36 if jump >= 500 else 0.14
-                deadline = time.monotonic() + max_extra_s
-                stable_hits = 0
-                for _ in range(10):
-                    if time.monotonic() >= deadline:
-                        break
-                    if flush_stale is not None:
-                        flush_stale()
-                    nxt = grab_frame()
-                    n_lu, n_sh = evaluate_luma_metrics(
-                        nxt.data, nxt.width, nxt.height, nxt.bytesperline, roi=cfg.roi
-                    )
-                    nxt_sc = _norm_score(n_sh, n_lu)
-                    frame = nxt
-                    ref = max(anchor_sc, nxt_sc, 1e-9)
-                    if abs(nxt_sc - anchor_sc) <= ref * 0.04:
-                        stable_hits += 1
-                        if stable_hits >= 2:
-                            break
-                    else:
-                        stable_hits = 0
-                        anchor_sc = nxt_sc
         return frame
 
     def measure(pos: int) -> tuple[float, float]:
@@ -223,10 +274,7 @@ def run_cdaf_autofocus(
         score = _norm_score(sharp, luma)
         coarse_scores.append(score)
         if score > best_score:
-            best_score = score
-            best_sharp = sharp
-            best_luma = luma
-            best_pos = pos
+            best_score, best_sharp, best_luma, best_pos = score, sharp, luma, pos
             drops_after_peak = 0
         elif early_stop_drops > 0 and idx >= 1 and best_sharp > 10.0:
             if score < best_score * 0.85:
@@ -236,9 +284,7 @@ def run_cdaf_autofocus(
             elif score >= best_score * 0.92:
                 drops_after_peak = 0
 
-    # Check whether the scene actually exhibits focus contrast modulation.
-    # On pitch-dark or blank featureless surfaces (low modulation across the full range),
-    # refining noise in Stage 2 adds latency without improving focus; skip straight to lock.
+    # Skip Stage 2 noise-chasing on pitch-dark or featureless flat scenes
     min_coarse = min(coarse_scores) if coarse_scores else 0.0
     max_coarse = max(coarse_scores) if coarse_scores else 0.0
     modulation = ((max_coarse - min_coarse) / max_coarse) if max_coarse > 0.0 else 0.0
@@ -246,8 +292,7 @@ def run_cdaf_autofocus(
     flat_scene = len(coarse_scores) >= 4 and modulation < flat_thr and best_sharp < 200.0
 
     if not flat_scene:
-        # Stage 2: Unidirectional upward fine sweep inside (best_pos - coarse_step, best_pos + coarse_step).
-        # Sweeping strictly upward (coil-driven) eliminates downward spring-return hysteresis inversion.
+        # Stage 2: Unidirectional upward fine sweep eliminates downward hysteresis inversion
         fine_span = max(fine_step, coarse_step - fine_step)
         fine_lo = max(min_pos, best_pos - fine_span)
         fine_hi = min(max_pos, best_pos + fine_span)
@@ -260,10 +305,7 @@ def run_cdaf_autofocus(
             sharp, luma = measure(pos)
             score = _norm_score(sharp, luma)
             if score > best_score:
-                best_score = score
-                best_sharp = sharp
-                best_luma = luma
-                best_pos = pos
+                best_score, best_sharp, best_luma, best_pos = score, sharp, luma, pos
                 fine_drops = 0
             elif early_stop_drops > 0 and pos > best_pos and best_sharp > 10.0:
                 if score < best_score * 0.90:
@@ -280,40 +322,16 @@ def run_cdaf_autofocus(
     )
     final_score = _norm_score(final_sharp, final_luma)
 
-    # Mechanical settling convergence check: heavy multi-element glass VCM barrels exhibit
-    # viscous return creep (especially returning toward infinity pos=0 under weak spring
-    # force alone). Monitor luma-normalized `_norm_score` against `best_score * 0.90` using
-    # a non-ratcheting `plateau_ref` so slow steady climbs are not cut short and minor AE
-    # luma ticks do not cause false retries or premature exits.
     if best_sharp > 20.0 and final_luma >= 20.0 and final_score < best_score * 0.90:
-        settle_deadline = time.monotonic() + 0.55
-        plateau_ref = final_score
-        stagnant = 0
-        for check_idx in range(16):
-            if time.monotonic() >= settle_deadline:
-                break
-            if flush_stale is not None:
-                flush_stale()
-            verify_frame = grab_frame()
-            verify_luma, verify_sharp = evaluate_luma_metrics(
-                verify_frame.data,
-                verify_frame.width,
-                verify_frame.height,
-                verify_frame.bytesperline,
-                roi=cfg.roi,
-            )
-            verify_score = _norm_score(verify_sharp, verify_luma)
-            if verify_score > final_score:
-                final_score, final_luma, final_sharp = verify_score, verify_luma, verify_sharp
-            if final_score >= best_score * 0.90:
-                break
-            if check_idx >= 3 and verify_score <= plateau_ref * 1.015:
-                stagnant += 1
-                if stagnant >= 3:
-                    break
-            else:
-                stagnant = 0
-                plateau_ref = max(plateau_ref, verify_score)
+        final_score, final_luma, final_sharp = _await_lock_convergence(
+            final_score,
+            final_luma,
+            final_sharp,
+            best_score=best_score,
+            roi=cfg.roi,
+            grab_frame=grab_frame,
+            flush_stale=flush_stale,
+        )
 
     elapsed_ms = (time.monotonic() - t0) * 1000.0
     curve = [

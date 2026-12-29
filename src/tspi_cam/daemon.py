@@ -16,11 +16,7 @@ from .camera import IMX415Camera
 from .config import (
     CameraConfig,
     DEFAULT_RUNTIME_DIR,
-    ExposureConfig,
-    FocusConfig,
     get_default_rotation,
-    parse_resolution,
-    resolve_focus_position,
 )
 from .discovery import read_sensor_runtime_status
 from .exceptions import DaemonError
@@ -46,88 +42,14 @@ def resolve_socket_path(custom_path: str | Path | None = None) -> str:
     return "/tmp/tspi-imx415-cam.sock"
 
 
-DEFAULT_SOCKET_PATH = resolve_socket_path()
-
-
 def _config_from_params(params: dict[str, Any], base: CameraConfig | None = None) -> CameraConfig:
     """Build a fresh, validated per-request CameraConfig without mutating `base`."""
-    cfg = (base if base is not None else CameraConfig()).validated()
-    w, h = cfg.width, cfg.height
-    if "resolution" in params and params["resolution"]:
-        w, h = parse_resolution(params["resolution"])
-    if "width" in params and params["width"] is not None:
-        w = int(params["width"])
-    if "height" in params and params["height"] is not None:
-        h = int(params["height"])
-
-    roi_raw = params.get("crop_roi")
-    crop_roi = tuple(float(x) for x in roi_raw) if roi_raw is not None else cfg.crop_roi
-
-    focus_roi_raw = params.get("focus_roi")
-    focus_roi = tuple(float(x) for x in focus_roi_raw) if focus_roi_raw is not None else cfg.focus.roi
-
-    raw_focus_pos = params.get("focus_pos", cfg.focus.position)
-    resolved_focus_pos = resolve_focus_position(raw_focus_pos)
-    focus_mode = params.get("focus_mode", cfg.focus.mode)
-    if resolved_focus_pos is not None and focus_mode == "auto":
-        focus_mode = "manual"
-
-    focus = FocusConfig(
-        mode=focus_mode,
-        position=resolved_focus_pos,
-        roi=focus_roi,  # type: ignore[arg-type]
-        min_pos=cfg.focus.min_pos,
-        max_pos=cfg.focus.max_pos,
-        coarse_step=cfg.focus.coarse_step,
-        fine_step=cfg.focus.fine_step,
-        settle_ms=cfg.focus.settle_ms,
-        settle_frames=cfg.focus.settle_frames,
-        early_stop_drops=cfg.focus.early_stop_drops,
-        slew_code=cfg.focus.slew_code,
+    return CameraConfig.from_mapping(
+        params,
+        base=base,
+        default_rotation=(int(get_default_rotation()) if base is None else None),
+        strict=False,
     )
-
-    exposure_val = params.get("exposure", cfg.exposure.exposure)
-    gain_val = params.get("analogue_gain", cfg.exposure.analogue_gain)
-    if "auto_exposure" in params:
-        auto_exp = bool(params["auto_exposure"])
-    elif params.get("exposure") is not None or params.get("analogue_gain") is not None:
-        auto_exp = False
-    else:
-        auto_exp = cfg.exposure.auto
-
-    exposure = ExposureConfig(
-        auto=auto_exp,
-        exposure=exposure_val,
-        analogue_gain=gain_val,
-        hflip=bool(params.get("hflip", cfg.exposure.hflip)),
-        vflip=bool(params.get("vflip", cfg.exposure.vflip)),
-        warmup_frames=int(params.get("warmup_frames", cfg.exposure.warmup_frames)),
-        min_warmup_frames=cfg.exposure.min_warmup_frames,
-        max_warmup_frames=cfg.exposure.max_warmup_frames,
-        ae_stable_delta=cfg.exposure.ae_stable_delta,
-    )
-    raw_rot = params.get("rotation")
-    if isinstance(raw_rot, bool):
-        raise ValueError(f"rotation must be 0, 90, 180, or 270, got {raw_rot!r}")
-    if raw_rot is not None:
-        eff_rotation = int(raw_rot)
-    else:
-        eff_rotation = int(get_default_rotation()) if base is None else int(cfg.rotation)
-
-    return CameraConfig(
-        width=w,
-        height=h,
-        fps=float(params.get("fps", cfg.fps)),
-        zoom=float(params.get("zoom", cfg.zoom)),
-        zoom_center_x=float(params.get("zoom_center_x", cfg.zoom_center_x)),
-        zoom_center_y=float(params.get("zoom_center_y", cfg.zoom_center_y)),
-        crop_roi=crop_roi,  # type: ignore[arg-type]
-        rotation=eff_rotation,  # type: ignore[arg-type]
-        image_format=params.get("image_format", cfg.image_format),
-        jpeg_quality=int(params.get("jpeg_quality", cfg.jpeg_quality)),
-        focus=focus,
-        exposure=exposure,
-    ).validated()
 
 
 def _recv_line_bounded(sock: socket.socket, max_bytes: int) -> bytes:
@@ -191,8 +113,6 @@ class CameraDaemon:
     def _sleep_camera_locked(self, force_vcm_pd: bool = True) -> dict[str, Any]:
         was_open = self._cam.is_open
         sensor_id = self._cam.topology.sensor_i2c_id if self._cam.topology else "5-0037"
-        vcm_pd = False
-        vcm_state: dict[str, Any] | None = None
 
         if was_open:
             self._cam.close()
@@ -223,9 +143,9 @@ class CameraDaemon:
         return {
             "was_open": False,
             "sensor_runtime_status": pm,
-            "vcm_powered_down": vcm_pd,
-            "vcm_state": vcm_state,
-            "low_power_idle": pm == "suspended" and vcm_pd,
+            "vcm_powered_down": False,
+            "vcm_state": None,
+            "low_power_idle": False,
         }
 
     def _watchdog_loop(self) -> None:
@@ -303,7 +223,7 @@ class CameraDaemon:
                 self._cam.config = cfg
                 if not self._cam.is_open:
                     self._cam.open()
-                res = self._cam.snap(
+                cap_res = self._cam.snap(
                     output_path=params.get("output_path"),
                     image_format=params.get("image_format"),
                     jpeg_quality=params.get("jpeg_quality"),
@@ -317,7 +237,7 @@ class CameraDaemon:
                 )
                 if self._cam.is_open:
                     self._last_activity = time.monotonic()
-                return {"ok": True, "result": res.as_dict()}
+                return {"ok": True, "result": cap_res.as_dict()}
 
             if method == "burst":
                 if not params.get("output_dir"):

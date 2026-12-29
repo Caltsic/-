@@ -111,6 +111,31 @@ def _parse_http_origin_host(url_value: str) -> str | None:
     return _normalize_host_netloc(parsed.netloc, parsed.scheme.lower())
 
 
+def _parse_byte_range(range_hdr: str, total: int) -> tuple[int, int] | None:
+    """Parse a single RFC 7233 `bytes=...` Range header against `total`; return None if unsatisfiable."""
+    if total <= 0:
+        return None
+    spec = range_hdr[6:].split(",", 1)[0].strip()
+    parts = spec.split("-")
+    if len(parts) != 2 or (not parts[0] and not parts[1]):
+        return None
+    try:
+        if parts[0]:
+            start = int(parts[0])
+            end = int(parts[1]) if parts[1] else (total - 1)
+        else:
+            suffix = int(parts[1])
+            if suffix <= 0:
+                return None
+            start = max(0, total - suffix)
+            end = total - 1
+    except ValueError:
+        return None
+    if start < 0 or start >= total or end < start:
+        return None
+    return start, min(end, total - 1)
+
+
 class _ConsoleRequestHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     timeout = REQUEST_TIMEOUT_SEC
@@ -304,32 +329,11 @@ class _ConsoleRequestHandler(BaseHTTPRequestHandler):
         status = HTTPStatus.OK
 
         if range_hdr and range_hdr.startswith("bytes="):
-            if total == 0:
-                self._send_range_not_satisfiable(0)
-                return
-            spec = range_hdr[6:].split(",", 1)[0].strip()
-            parts = spec.split("-")
-            if len(parts) != 2 or (not parts[0] and not parts[1]):
+            parsed_range = _parse_byte_range(range_hdr, total)
+            if parsed_range is None:
                 self._send_range_not_satisfiable(total)
                 return
-            try:
-                if parts[0]:
-                    start = int(parts[0])
-                    end = int(parts[1]) if parts[1] else (total - 1)
-                else:
-                    suffix = int(parts[1])
-                    if suffix <= 0:
-                        self._send_range_not_satisfiable(total)
-                        return
-                    start = max(0, total - suffix)
-                    end = total - 1
-            except ValueError:
-                self._send_range_not_satisfiable(total)
-                return
-            if start < 0 or start >= total or end < start:
-                self._send_range_not_satisfiable(total)
-                return
-            end = min(end, total - 1)
+            start, end = parsed_range
             status = HTTPStatus.PARTIAL_CONTENT
 
         length = max(0, end - start + 1) if total > 0 else 0
@@ -541,8 +545,6 @@ class _ConsoleRequestHandler(BaseHTTPRequestHandler):
             self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.CONFLICT)
         except ValueError as exc:
             self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
-        except CameraError as exc:
-            self._send_json({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, HTTPStatus.INTERNAL_SERVER_ERROR)
         except Exception as exc:
             self._send_json({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, HTTPStatus.INTERNAL_SERVER_ERROR)
 

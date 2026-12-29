@@ -44,7 +44,18 @@ from .v4l2_native import (
     get_subdev_ctrl,
     set_subdev_ctrl,
 )
-from .vcm import DW9714VCM, infer_vcm_powered_down, read_vcm_power_marker
+from .vcm import DW9714VCM, VCMState, infer_vcm_powered_down, read_vcm_power_marker
+
+
+def _format_vcm_state(st: VCMState, inferred_pd: bool) -> dict[str, Any]:
+    return {
+        "position": st.position,
+        "power_down": inferred_pd,
+        "raw_pd_bit": st.power_down,
+        "moving": st.moving,
+        "slew_code": st.slew_code,
+        "coil_state": "powered_down" if inferred_pd else "energized",
+    }
 
 
 class IMX415Camera:
@@ -121,21 +132,29 @@ class IMX415Camera:
             self.close()
             raise
 
+    def _reset_stream_state(self, *, clear_session_meta: bool = False) -> None:
+        self._stream = None
+        self._active_size = None
+        self._active_crop = None
+        self._requested_crop = None
+        self._ae_warmed = False
+        self._fast_rewarm = False
+        if clear_session_meta:
+            self._applied_subdev_key = None
+            self._last_focus = None
+
+    def _close_stream(self, *, clear_session_meta: bool = False) -> None:
+        if self._stream is None:
+            return
+        try:
+            self._stream.close()
+        finally:
+            self._reset_stream_state(clear_session_meta=clear_session_meta)
+
     def close(self) -> None:
         """Immediately stop V4L2 stream (sensor -> suspended), power down VCM (0 mA), release lock."""
         try:
-            if self._stream is not None:
-                try:
-                    self._stream.close()
-                finally:
-                    self._stream = None
-                    self._active_size = None
-                    self._active_crop = None
-                    self._requested_crop = None
-                    self._applied_subdev_key = None
-                    self._ae_warmed = False
-                    self._fast_rewarm = False
-                    self._last_focus = None
+            self._close_stream(clear_session_meta=True)
         finally:
             try:
                 if self._vcm is not None:
@@ -180,25 +199,9 @@ class IMX415Camera:
                 return
             except (V4L2Error, OSError):
                 # Fall back cleanly to full close + reopen
-                try:
-                    self._stream.close()
-                finally:
-                    self._stream = None
-                    self._active_size = None
-                    self._active_crop = None
-                    self._requested_crop = None
-                    self._ae_warmed = False
-                    self._fast_rewarm = False
+                self._close_stream()
         elif self._stream is not None:
-            try:
-                self._stream.close()
-            finally:
-                self._stream = None
-                self._active_size = None
-                self._active_crop = None
-                self._requested_crop = None
-                self._ae_warmed = False
-                self._fast_rewarm = False
+            self._close_stream()
 
         stream = V4L2MplaneStream(self.topology.video_device, buffer_count=4)
         try:
@@ -516,6 +519,82 @@ class IMX415Camera:
             target_height=th,
         )
 
+    def _resolve_snap_focus(
+        self,
+        frame: RawFrame,
+        focus_mode: str | None,
+        focus_pos: int | str | None,
+    ) -> tuple[FocusResult | None, RawFrame]:
+        assert self._stream is not None
+        eff_mode = focus_mode if focus_mode is not None else self.config.focus.mode
+        resolved_pos = resolve_focus_position(focus_pos)
+        if resolved_pos is None and eff_mode == "manual":
+            resolved_pos = self.config.focus.resolve_position()
+        focus_result: FocusResult | None = self._last_focus
+
+        if self._vcm is None:
+            if resolved_pos is not None or eff_mode == "manual":
+                raise VCMError("VCM autofocus actuator (0x0c) is not available or not accessible.")
+            if eff_mode == "auto":
+                focus_result = FocusResult("unavailable", 0, 0.0, 0.0, 0, 0.0)
+            return focus_result, frame
+
+        if resolved_pos is not None:
+            focus_result = self.set_focus(resolved_pos)
+            self._stream.flush_stale()
+            return focus_result, self._stream.read_frame()
+        if eff_mode == "auto":
+            focus_result = self.autofocus(self.config.focus)
+            self._stream.flush_stale()
+            return focus_result, self._stream.read_frame()
+        if eff_mode == "keep" and self._last_focus is not None:
+            # Lightweight summary rather than repeating historical sweep_curve
+            focus_result = FocusResult(
+                mode="keep",
+                position=self._last_focus.position,
+                sharpness=self._last_focus.sharpness,
+                luma_mean=self._last_focus.luma_mean,
+                steps_evaluated=0,
+                elapsed_ms=0.0,
+                sweep_curve=[],
+            )
+        elif eff_mode == "off":
+            self._vcm.power_down()
+            focus_result = None
+            self._last_focus = None
+        return focus_result, frame
+
+    def _build_inline_payload(
+        self,
+        frame: RawFrame,
+        encoded: bytes,
+        *,
+        fmt: ImageFormat,
+        qual: int,
+        rot: Rotation,
+        max_inline_bytes: int | None,
+        inline_max_width: int,
+    ) -> tuple[bytes | None, str, str | None]:
+        """Select full bytes or context-safe downscaled JPEG preview under `max_inline_bytes`."""
+        if max_inline_bytes is not None and max_inline_bytes <= 0:
+            return None, "omitted_too_large", None
+        if max_inline_bytes is None or len(encoded) <= max_inline_bytes:
+            return encoded, "full", ("image/png" if fmt == "png" else "image/jpeg")
+
+        preview_dims = self.compute_preview_dimensions(
+            frame.width, frame.height, rotation=rot, max_edge=inline_max_width
+        )
+        qualities: tuple[int, ...] = (78, 60, 45)
+        if preview_dims is None and fmt in ("jpeg", "jpg"):
+            qualities = tuple(q for q in qualities if q < qual)
+        for q in qualities:
+            candidate = self._encode_inline_preview(
+                frame, rotation=rot, max_width=inline_max_width, quality=q
+            )
+            if len(candidate) <= max_inline_bytes:
+                return candidate, "preview_downscaled", "image/jpeg"
+        return None, "omitted_too_large", None
+
     def snap(
         self,
         output_path: str | Path | None = None,
@@ -545,49 +624,7 @@ class IMX415Camera:
             self._ensure_subdev_settings(self.config.exposure, self.config.fps)
 
             warmup_frames, frame = self._warmup_ae(self.config.exposure)
-
-            eff_focus_mode = focus_mode if focus_mode is not None else self.config.focus.mode
-            resolved_pos = resolve_focus_position(focus_pos)
-            if resolved_pos is None and eff_focus_mode == "manual":
-                resolved_pos = self.config.focus.resolve_position()
-            focus_result: FocusResult | None = self._last_focus
-
-            if self._vcm is None:
-                if resolved_pos is not None or eff_focus_mode == "manual":
-                    raise VCMError("VCM autofocus actuator (0x0c) is not available or not accessible.")
-                if eff_focus_mode == "auto":
-                    focus_result = FocusResult(
-                        mode="unavailable",
-                        position=0,
-                        sharpness=0.0,
-                        luma_mean=0.0,
-                        steps_evaluated=0,
-                        elapsed_ms=0.0,
-                    )
-            else:
-                if resolved_pos is not None:
-                    focus_result = self.set_focus(resolved_pos)
-                    self._stream.flush_stale()
-                    frame = self._stream.read_frame()
-                elif eff_focus_mode == "auto":
-                    focus_result = self.autofocus(self.config.focus)
-                    self._stream.flush_stale()
-                    frame = self._stream.read_frame()
-                elif eff_focus_mode == "keep" and self._last_focus is not None:
-                    # Return lightweight summary rather than repeating historical sweep_curve
-                    focus_result = FocusResult(
-                        mode="keep",
-                        position=self._last_focus.position,
-                        sharpness=self._last_focus.sharpness,
-                        luma_mean=self._last_focus.luma_mean,
-                        steps_evaluated=0,
-                        elapsed_ms=0.0,
-                        sweep_curve=[],
-                    )
-                elif eff_focus_mode == "off":
-                    self._vcm.power_down()
-                    focus_result = None
-                    self._last_focus = None
+            focus_result, frame = self._resolve_snap_focus(frame, focus_mode, focus_pos)
 
             luma, sharp = evaluate_luma_metrics(
                 frame.data, frame.width, frame.height, frame.bytesperline, roi=self.config.focus.roi
@@ -612,39 +649,15 @@ class IMX415Camera:
             inline_mode: str | None = None
             inline_mime: str | None = None
             if include_base64:
-                if max_inline_bytes is not None and max_inline_bytes <= 0:
-                    inline_bytes = None
-                    inline_mode = "omitted_too_large"
-                    inline_mime = None
-                elif max_inline_bytes is None or len(encoded) <= max_inline_bytes:
-                    inline_bytes = encoded
-                    inline_mode = "full"
-                    inline_mime = "image/png" if fmt == "png" else "image/jpeg"
-                else:
-                    # Generate a context-safe downscaled JPEG preview for multimodal agents;
-                    # step quality down if a high-detail scene slightly exceeds max_inline_bytes.
-                    preview_dims = self.compute_preview_dimensions(
-                        frame.width, frame.height, rotation=rot, max_edge=inline_max_width
-                    )
-                    qualities: tuple[int, ...] = (78, 60, 45)
-                    if preview_dims is None and fmt in ("jpeg", "jpg"):
-                        qualities = tuple(q for q in qualities if q < qual)
-                    preview_fit: bytes | None = None
-                    for q in qualities:
-                        candidate = self._encode_inline_preview(
-                            frame, rotation=rot, max_width=inline_max_width, quality=q
-                        )
-                        if len(candidate) <= max_inline_bytes:
-                            preview_fit = candidate
-                            break
-                    if preview_fit is not None:
-                        inline_bytes = preview_fit
-                        inline_mode = "preview_downscaled"
-                        inline_mime = "image/jpeg"
-                    else:
-                        inline_bytes = None
-                        inline_mode = "omitted_too_large"
-                        inline_mime = None
+                inline_bytes, inline_mode, inline_mime = self._build_inline_payload(
+                    frame,
+                    encoded,
+                    fmt=fmt,
+                    qual=qual,
+                    rot=rot,
+                    max_inline_bytes=max_inline_bytes,
+                    inline_max_width=inline_max_width,
+                )
 
             sensor_id = self.topology.sensor_i2c_id
             should_close = close_after or opened_here
@@ -662,7 +675,6 @@ class IMX415Camera:
 
             pm_state = read_sensor_runtime_status(sensor_id)
             elapsed_ms = (time.monotonic() - t0) * 1000.0
-
             b64 = base64.b64encode(inline_bytes).decode("ascii") if inline_bytes is not None else None
             return CaptureResult(
                 path=str(Path(output_path).resolve()) if output_path is not None else None,
@@ -732,6 +744,38 @@ class IMX415Camera:
                     results[-1].vcm_powered_down = self._last_vcm_powered_down
         return results
 
+    def _prepare_video_focus(
+        self,
+        topology: CameraTopology,
+        crop: CropRect,
+        vcm: DW9714VCM,
+    ) -> FocusResult | None:
+        manual_pos = self.config.focus.resolve_position()
+        if self.config.focus.mode == "auto":
+            # Quick pre-focus via V4L2 stream, then release V4L2 before GStreamer opens it
+            pre = V4L2MplaneStream(topology.video_device, buffer_count=3)
+            try:
+                pre.open()
+                pre.set_crop(crop)
+                pre.configure(min(1280, self.config.width), min(720, self.config.height))
+                pre.start()
+                pre.drain(8, zero_copy=True)
+                return run_cdaf_autofocus(
+                    vcm,
+                    pre.read_frame,
+                    self.config.focus,
+                    discard_frame=pre.discard_frame,
+                    flush_stale=pre.flush_stale,
+                )
+            finally:
+                pre.close()
+        if self.config.focus.mode == "manual" and manual_pos is not None:
+            pos = vcm.move(manual_pos, settle_ms=45, wait_idle=True)
+            return FocusResult("manual", pos, 0.0, 0.0, 1, 45.0)
+        if self.config.focus.mode == "off":
+            vcm.power_down()
+        return None
+
     def record_video(
         self,
         output_path: str | Path,
@@ -769,33 +813,7 @@ class IMX415Camera:
                     slew_code=self.config.focus.slew_code,
                     power_down_on_close=True,
                 ).open()
-
-                manual_pos = self.config.focus.resolve_position()
-                if self.config.focus.mode == "auto":
-                    # Quick pre-focus via V4L2 stream, then release V4L2 before GStreamer opens it
-                    pre = V4L2MplaneStream(topology.video_device, buffer_count=3)
-                    try:
-                        pre.open()
-                        pre.set_crop(crop)
-                        pre.configure(min(1280, self.config.width), min(720, self.config.height))
-                        pre.start()
-                        pre.drain(8, zero_copy=True)
-                        focus_result = run_cdaf_autofocus(
-                            vcm,
-                            pre.read_frame,
-                            self.config.focus,
-                            discard_frame=pre.discard_frame,
-                            flush_stale=pre.flush_stale,
-                        )
-                    finally:
-                        pre.close()
-                elif self.config.focus.mode == "manual" and manual_pos is not None:
-                    pos = vcm.move(manual_pos, settle_ms=45, wait_idle=True)
-                    focus_result = FocusResult(
-                        mode="manual", position=pos, sharpness=0.0, luma_mean=0.0, steps_evaluated=1, elapsed_ms=45.0
-                    )
-                elif self.config.focus.mode == "off":
-                    vcm.power_down()
+                focus_result = self._prepare_video_focus(topology, crop, vcm)
             elif self.config.focus.mode == "manual" and self.config.focus.resolve_position() is not None:
                 raise VCMError("VCM autofocus actuator (0x0c) is not available or not accessible.")
 
@@ -891,14 +909,7 @@ class IMX415Camera:
                         marker=marker,
                         sensor_suspended=(topo.runtime_status == "suspended"),
                     )
-                    vcm_state = {
-                        "position": st.position,
-                        "power_down": inferred_pd,
-                        "raw_pd_bit": st.power_down,
-                        "moving": st.moving,
-                        "slew_code": st.slew_code,
-                        "coil_state": "powered_down" if inferred_pd else "energized",
-                    }
+                    vcm_state = _format_vcm_state(st, inferred_pd)
                 finally:
                     vcm.close()
             except Exception as exc:
@@ -933,14 +944,7 @@ class IMX415Camera:
                     sensor_suspended=(pm == "suspended"),
                 )
                 vcm_pd = bool(write_ok and inferred_pd)
-                vcm_state = {
-                    "position": st.position,
-                    "power_down": inferred_pd,
-                    "raw_pd_bit": st.power_down,
-                    "moving": st.moving,
-                    "slew_code": st.slew_code,
-                    "coil_state": "powered_down" if inferred_pd else "energized",
-                }
+                vcm_state = _format_vcm_state(st, inferred_pd)
         return {
             "vcm_powered_down": vcm_pd,
             "vcm_state": vcm_state,

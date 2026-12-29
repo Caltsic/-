@@ -20,12 +20,10 @@ from typing import Any
 from .camera import IMX415Camera
 from .config import (
     CameraConfig,
-    ExposureConfig,
-    FocusConfig,
+    PACKAGE_VERSION,
     SENSOR_MAX_HEIGHT,
     SENSOR_MAX_WIDTH,
     get_default_rotation,
-    parse_resolution,
     resolve_focus_position,
 )
 from .daemon import DaemonClient, resolve_socket_path
@@ -34,7 +32,7 @@ from .discovery import read_sensor_runtime_status
 PROTOCOL_VERSION = "2024-11-05"
 SERVER_INFO = {
     "name": "tspi-imx415-cam",
-    "version": "0.3.0",
+    "version": PACKAGE_VERSION,
 }
 
 # 128 KiB default inline preview cap avoids the 1080p-larger-than-4K inversion while
@@ -176,33 +174,29 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
 ]
 
 
+def _parse_env_float(env_var: str, default: float, lo: float, hi: float) -> float:
+    raw = os.environ.get(env_var, "").strip()
+    if raw:
+        try:
+            val = float(raw)
+            if math.isfinite(val):
+                return max(lo, min(hi, val))
+        except ValueError:
+            pass
+    return default
+
+
 def _resolve_mcp_idle_timeout(idle_timeout_sec: float | None = None) -> float:
     if idle_timeout_sec is not None:
         val = float(idle_timeout_sec)
         if not math.isfinite(val):
             raise ValueError(f"idle_timeout_sec must be finite, got {idle_timeout_sec!r}")
         return max(1.0, min(120.0, val))
-    env_val = os.environ.get("TSPI_CAM_MCP_IDLE_TIMEOUT", "").strip()
-    if env_val:
-        try:
-            val = float(env_val)
-            if math.isfinite(val):
-                return max(1.0, min(120.0, val))
-        except ValueError:
-            pass
-    return DEFAULT_MCP_IDLE_TIMEOUT_SEC
+    return _parse_env_float("TSPI_CAM_MCP_IDLE_TIMEOUT", DEFAULT_MCP_IDLE_TIMEOUT_SEC, 1.0, 120.0)
 
 
 def _resolve_mcp_lock_timeout() -> float:
-    env_val = os.environ.get("TSPI_CAM_MCP_LOCK_TIMEOUT", "").strip()
-    if env_val:
-        try:
-            val = float(env_val)
-            if math.isfinite(val):
-                return max(0.5, min(60.0, val))
-        except ValueError:
-            pass
-    return DEFAULT_MCP_LOCK_TIMEOUT_SEC
+    return _parse_env_float("TSPI_CAM_MCP_LOCK_TIMEOUT", DEFAULT_MCP_LOCK_TIMEOUT_SEC, 0.5, 60.0)
 
 
 def _arg(args: dict[str, Any], key: str, default: Any) -> Any:
@@ -518,56 +512,295 @@ def _effective_mcp_rotation(args: dict[str, Any]) -> int:
     raw = args.get("rotation")
     if raw is None:
         return int(get_default_rotation())
-    if isinstance(raw, bool):
+    if isinstance(raw, bool) or (isinstance(raw, float) and not (math.isfinite(raw) and raw.is_integer())):
         raise ValueError(f"rotation must be 0, 90, 180, or 270, got {raw!r}")
-    return int(raw)
+    rot = int(raw)
+    if rot not in (0, 90, 180, 270):
+        raise ValueError(f"rotation must be 0, 90, 180, or 270, got {raw!r}")
+    return rot
 
 
 def _build_direct_config(args: dict[str, Any], default_res: str = "1080p") -> tuple[CameraConfig, int | None]:
-    w, h = parse_resolution(str(_arg(args, "resolution", default_res)))
-    roi_raw = args.get("crop_roi")
-    crop_roi = tuple(float(x) for x in roi_raw) if roi_raw else None
-    focus_roi_raw = args.get("focus_roi")
-    focus_roi = tuple(float(x) for x in focus_roi_raw) if focus_roi_raw else (0.25, 0.25, 0.5, 0.5)
+    cfg = CameraConfig.from_mapping(
+        args,
+        default_resolution=default_res,
+        default_rotation=int(get_default_rotation()),
+        lock_timeout_sec=_resolve_mcp_lock_timeout(),
+        strict=False,
+    )
+    return cfg, cfg.focus.resolve_position()
 
+
+def _daemon_base_params(args: dict[str, Any], default_focus_mode: str = "auto") -> dict[str, Any]:
     focus_pos = resolve_focus_position(args.get("focus_pos"))
-    focus_mode = str(_arg(args, "focus_mode", _arg(args, "mode", "auto")))
+    focus_mode = str(_arg(args, "focus_mode", default_focus_mode))
     if focus_pos is not None and focus_mode == "auto":
         focus_mode = "manual"
+    params = {k: v for k, v in args.items() if v is not None}
+    params["rotation"] = _effective_mcp_rotation(args)
+    params["focus_mode"] = focus_mode
+    params["focus_pos"] = focus_pos
+    return params
 
-    exp_val = args.get("exposure")
-    gain_val = args.get("analogue_gain")
-    if args.get("auto_exposure") is not None:
-        auto_exp = bool(args["auto_exposure"])
+
+def _tool_status(
+    _args: dict[str, Any],
+    client: DaemonClient,
+    use_daemon: bool,
+    session: MCPWarmSession | None,
+) -> dict[str, Any]:
+    data = client.call("status") if use_daemon else IMX415Camera.hardware_status()
+    if not use_daemon and session is not None:
+        data["warm_session"] = session.status_dict()
+    return {"content": [{"type": "text", "text": _compact_json(_compact_status(data))}]}
+
+
+def _tool_power_off(
+    _args: dict[str, Any],
+    client: DaemonClient,
+    use_daemon: bool,
+    session: MCPWarmSession | None,
+) -> dict[str, Any]:
+    if use_daemon:
+        if session is not None:
+            session.close_if_open()
+        data = client.call("close")
+    elif session is not None:
+        data = session.power_off()
     else:
-        auto_exp = exp_val is None and gain_val is None
+        data = IMX415Camera.force_power_off()
+    return {"content": [{"type": "text", "text": _compact_json(data)}]}
 
-    cfg = CameraConfig(
-        width=w,
-        height=h,
-        fps=float(_arg(args, "fps", 30.0)),
-        zoom=float(_arg(args, "zoom", 1.0)),
-        zoom_center_x=float(_arg(args, "zoom_center_x", 0.5)),
-        zoom_center_y=float(_arg(args, "zoom_center_y", 0.5)),
-        crop_roi=crop_roi,  # type: ignore[arg-type]
-        rotation=_effective_mcp_rotation(args),  # type: ignore[arg-type]
-        image_format=str(_arg(args, "image_format", "jpeg")),  # type: ignore[arg-type]
-        jpeg_quality=int(_arg(args, "jpeg_quality", 90)),
-        focus=FocusConfig(
-            mode=focus_mode,  # type: ignore[arg-type]
-            position=focus_pos,
-            roi=focus_roi,  # type: ignore[arg-type]
-        ),
-        exposure=ExposureConfig(
-            auto=auto_exp,
-            exposure=exp_val,
-            analogue_gain=gain_val,
-            hflip=bool(_arg(args, "hflip", False)),
-            vflip=bool(_arg(args, "vflip", False)),
-        ),
-        lock_timeout_sec=_resolve_mcp_lock_timeout(),
-    ).validated()
-    return cfg, focus_pos
+
+def _tool_capture(
+    args: dict[str, Any],
+    client: DaemonClient,
+    use_daemon: bool,
+    session: MCPWarmSession | None,
+) -> dict[str, Any]:
+    fmt = str(_arg(args, "image_format", "jpeg"))
+    ext = "png" if fmt == "png" else "jpg"
+    out_path = _arg(args, "output_path", "") or str(
+        Path(tempfile.gettempdir()) / f"tspi_cam_{int(time.time() * 1000)}.{ext}"
+    )
+    return_image = bool(_arg(args, "return_image", True))
+    max_inline_bytes = int(_arg(args, "max_inline_bytes", DEFAULT_MAX_INLINE_BYTES))
+    inline_max_width = int(_arg(args, "inline_max_width", DEFAULT_INLINE_MAX_WIDTH))
+    keep_warm = bool(_arg(args, "keep_warm", False))
+    include_curve = bool(_arg(args, "include_focus_curve", False))
+
+    warm_timeout: float | None = None
+    if use_daemon:
+        if session is not None:
+            session.close_if_open()
+        params = _daemon_base_params(args)
+        params.update(
+            {
+                "output_path": out_path,
+                "include_base64": return_image,
+                "max_inline_bytes": max_inline_bytes,
+                "inline_max_width": inline_max_width,
+                "close_after": not keep_warm,
+            }
+        )
+        res_dict = client.call("capture", params)
+        if keep_warm and res_dict.get("sensor_power_after") == "active":
+            res_dict["warm_session"] = True
+    elif session is not None:
+        cfg, focus_pos = _build_direct_config(args)
+        res_dict = session.capture(
+            cfg,
+            output_path=out_path,
+            focus_pos=focus_pos,
+            return_image=return_image,
+            max_inline_bytes=max_inline_bytes,
+            inline_max_width=inline_max_width,
+            keep_warm=keep_warm,
+        )
+        warm_timeout = session.idle_timeout_sec if keep_warm else None
+    else:
+        cfg, focus_pos = _build_direct_config(args)
+        cap_res = IMX415Camera(cfg).snap(
+            output_path=out_path,
+            focus_pos=focus_pos,
+            include_base64=return_image,
+            max_inline_bytes=max_inline_bytes if return_image else None,
+            inline_max_width=inline_max_width,
+            close_after=True,
+        )
+        res_dict = cap_res.as_dict()
+
+    b64 = res_dict.pop("base64_data", None)
+    inline_mime = res_dict.get("inline_image_mime")
+    compact_meta = _compact_capture(
+        res_dict,
+        include_curve=include_curve,
+        warm_idle_timeout=warm_timeout,
+    )
+    content: list[dict[str, Any]] = [{"type": "text", "text": _compact_json(compact_meta)}]
+    if return_image and b64:
+        mime = inline_mime or ("image/png" if res_dict.get("image_format") == "png" else "image/jpeg")
+        content.append({"type": "image", "data": b64, "mimeType": mime})
+    return {"content": content}
+
+
+def _tool_focus(
+    args: dict[str, Any],
+    client: DaemonClient,
+    use_daemon: bool,
+    session: MCPWarmSession | None,
+) -> dict[str, Any]:
+    keep_warm = bool(_arg(args, "keep_warm", False))
+    include_curve = bool(_arg(args, "include_focus_curve", False))
+    focus_pos = resolve_focus_position(args.get("focus_pos"))
+    if use_daemon:
+        if session is not None:
+            session.close_if_open()
+        params = {
+            "resolution": _arg(args, "resolution", "720p"),
+            "focus_mode": "manual" if focus_pos is not None else _arg(args, "mode", "auto"),
+            "position": focus_pos,
+            "focus_roi": args.get("focus_roi"),
+            "close_after": not keep_warm,
+        }
+        res_dict = client.call("focus", params)
+        if keep_warm:
+            res_dict.setdefault("warm_session", True)
+    elif session is not None:
+        cfg, resolved_pos = _build_direct_config(args, default_res="720p")
+        res_dict = session.focus(cfg, focus_pos=resolved_pos, keep_warm=keep_warm)
+    else:
+        cfg, resolved_pos = _build_direct_config(args, default_res="720p")
+        with IMX415Camera(cfg) as cam:
+            fres = cam.set_focus(resolved_pos) if resolved_pos is not None else cam.autofocus(cfg.focus)
+            sensor_id = cam.topology.sensor_i2c_id if cam.topology else "5-0037"
+        vcm_pd = cam.vcm_powered_down
+        time.sleep(0.08)
+        res_dict = fres.as_dict()
+        res_dict["vcm_powered_down"] = vcm_pd
+        res_dict["sensor_power_after"] = read_sensor_runtime_status(sensor_id)
+    return {"content": [{"type": "text", "text": _compact_json(_compact_focus(res_dict, include_curve=include_curve))}]}
+
+
+def _tool_burst(
+    args: dict[str, Any],
+    client: DaemonClient,
+    use_daemon: bool,
+    session: MCPWarmSession | None,
+) -> dict[str, Any]:
+    out_dir = _arg(args, "output_dir", "") or str(
+        Path(tempfile.gettempdir()) / f"tspi_cam_burst_{int(time.time() * 1000)}"
+    )
+    count = int(_arg(args, "count", 3))
+    interval_ms = int(_arg(args, "interval_ms", 200))
+    prefix = str(_arg(args, "prefix", "burst"))
+    keep_warm = bool(_arg(args, "keep_warm", False))
+
+    if use_daemon:
+        if session is not None:
+            session.close_if_open()
+        params = _daemon_base_params(args)
+        params.update(
+            {
+                "output_dir": out_dir,
+                "count": count,
+                "interval_ms": interval_ms,
+                "prefix": prefix,
+                "close_after": not keep_warm,
+            }
+        )
+        timeout = max(60.0, count * (max(0, interval_ms) / 1000.0 + 2.0) + 20.0)
+        res_dict = client.call("burst", params, timeout_sec=timeout)
+        if keep_warm:
+            res_dict.setdefault("warm_session", True)
+    elif session is not None:
+        cfg, _ = _build_direct_config(args)
+        res_dict = session.burst(
+            cfg,
+            output_dir=out_dir,
+            count=count,
+            interval_ms=interval_ms,
+            prefix=prefix,
+            keep_warm=keep_warm,
+        )
+    else:
+        cfg, _ = _build_direct_config(args)
+        frames = IMX415Camera(cfg).capture_burst(
+            output_dir=out_dir,
+            count=count,
+            interval_ms=interval_ms,
+            prefix=prefix,
+            close_after=True,
+        )
+        res_dict = {"count": len(frames), "frames": [f.as_dict() for f in frames]}
+
+    compact_frames = [
+        _compact_capture(f, include_curve=False)
+        for f in (res_dict.get("frames") or [])
+        if isinstance(f, dict)
+    ]
+    payload: dict[str, Any] = {
+        "count": res_dict.get("count", len(compact_frames)),
+        "frames": compact_frames,
+    }
+    if res_dict.get("warm_session"):
+        payload["warm_session"] = True
+        if "warm_idle_timeout_sec" in res_dict:
+            payload["warm_idle_timeout_sec"] = res_dict["warm_idle_timeout_sec"]
+    return {"content": [{"type": "text", "text": _compact_json(payload)}]}
+
+
+def _tool_record_video(
+    args: dict[str, Any],
+    client: DaemonClient,
+    use_daemon: bool,
+    session: MCPWarmSession | None,
+) -> dict[str, Any]:
+    out_video = _arg(args, "output_path", "")
+    if not out_video:
+        raise ValueError("camera_record_video requires 'output_path'")
+    duration_sec = float(_arg(args, "duration_sec", 5.0))
+    codec = str(_arg(args, "codec", "h264"))
+    bitrate_kbps = int(_arg(args, "bitrate_kbps", 8000))
+
+    if use_daemon:
+        if session is not None:
+            session.close_if_open()
+        params = _daemon_base_params(args)
+        params["output_path"] = str(out_video)
+        timeout = max(60.0, duration_sec * 3.0 + 30.0)
+        res_dict = client.call("video", params, timeout_sec=timeout)
+    elif session is not None:
+        cfg, _ = _build_direct_config(args)
+        res_dict = session.record_video(
+            cfg,
+            output_path=str(out_video),
+            duration_sec=duration_sec,
+            codec=codec,
+            bitrate_kbps=bitrate_kbps,
+        )
+    else:
+        cfg, _ = _build_direct_config(args)
+        vid_res = IMX415Camera(cfg).record_video(
+            output_path=str(out_video),
+            duration_sec=duration_sec,
+            codec=codec,  # type: ignore[arg-type]
+            bitrate_kbps=bitrate_kbps,
+        )
+        res_dict = vid_res.as_dict()
+    if isinstance(res_dict.get("focus"), dict):
+        res_dict["focus"] = _compact_focus(res_dict["focus"], include_curve=False)
+    return {"content": [{"type": "text", "text": _compact_json(res_dict)}]}
+
+
+_TOOL_HANDLERS = {
+    "camera_status": _tool_status,
+    "camera_power_off": _tool_power_off,
+    "camera_capture": _tool_capture,
+    "camera_focus": _tool_focus,
+    "camera_burst": _tool_burst,
+    "camera_record_video": _tool_record_video,
+}
 
 
 def _execute_tool(
@@ -576,248 +809,11 @@ def _execute_tool(
     socket_path: str | None = None,
     session: MCPWarmSession | None = None,
 ) -> dict[str, Any]:
+    handler = _TOOL_HANDLERS.get(name)
+    if handler is None:
+        raise ValueError(f"Unknown MCP tool: {name}")
     client = DaemonClient(socket_path=resolve_socket_path(socket_path))
-    use_daemon = client.is_available()
-
-    if name == "camera_status":
-        data = client.call("status") if use_daemon else IMX415Camera.hardware_status()
-        if not use_daemon and session is not None:
-            data["warm_session"] = session.status_dict()
-        return {"content": [{"type": "text", "text": _compact_json(_compact_status(data))}]}
-
-    if name == "camera_power_off":
-        if use_daemon:
-            if session is not None:
-                session.close_if_open()
-            data = client.call("close")
-        elif session is not None:
-            data = session.power_off()
-        else:
-            data = IMX415Camera.force_power_off()
-        return {"content": [{"type": "text", "text": _compact_json(data)}]}
-
-    if name == "camera_capture":
-        fmt = str(_arg(args, "image_format", "jpeg"))
-        ext = "png" if fmt == "png" else "jpg"
-        out_path = _arg(args, "output_path", "")
-        if not out_path:
-            out_path = str(Path(tempfile.gettempdir()) / f"tspi_cam_{int(time.time() * 1000)}.{ext}")
-
-        return_image = bool(_arg(args, "return_image", True))
-        max_inline_bytes = int(_arg(args, "max_inline_bytes", DEFAULT_MAX_INLINE_BYTES))
-        inline_max_width = int(_arg(args, "inline_max_width", DEFAULT_INLINE_MAX_WIDTH))
-        keep_warm = bool(_arg(args, "keep_warm", False))
-        include_curve = bool(_arg(args, "include_focus_curve", False))
-
-        warm_timeout: float | None = None
-        if use_daemon:
-            if session is not None:
-                session.close_if_open()
-            focus_pos = resolve_focus_position(args.get("focus_pos"))
-            focus_mode = str(_arg(args, "focus_mode", "auto"))
-            if focus_pos is not None and focus_mode == "auto":
-                focus_mode = "manual"
-            params = {k: v for k, v in args.items() if v is not None}
-            params["rotation"] = _effective_mcp_rotation(args)
-            params["focus_mode"] = focus_mode
-            params["focus_pos"] = focus_pos
-            params["output_path"] = out_path
-            params["include_base64"] = return_image
-            params["max_inline_bytes"] = max_inline_bytes
-            params["inline_max_width"] = inline_max_width
-            params["close_after"] = not keep_warm
-            res_dict = client.call("capture", params)
-            if keep_warm and res_dict.get("sensor_power_after") == "active":
-                res_dict["warm_session"] = True
-        elif session is not None:
-            cfg, focus_pos = _build_direct_config(args)
-            res_dict = session.capture(
-                cfg,
-                output_path=out_path,
-                focus_pos=focus_pos,
-                return_image=return_image,
-                max_inline_bytes=max_inline_bytes,
-                inline_max_width=inline_max_width,
-                keep_warm=keep_warm,
-            )
-            warm_timeout = session.idle_timeout_sec if keep_warm else None
-        else:
-            cfg, focus_pos = _build_direct_config(args)
-            cam = IMX415Camera(cfg)
-            res = cam.snap(
-                output_path=out_path,
-                focus_pos=focus_pos,
-                include_base64=return_image,
-                max_inline_bytes=max_inline_bytes if return_image else None,
-                inline_max_width=inline_max_width,
-                close_after=True,
-            )
-            res_dict = res.as_dict()
-
-        b64 = res_dict.pop("base64_data", None)
-        inline_mime = res_dict.get("inline_image_mime")
-        compact_meta = _compact_capture(
-            res_dict,
-            include_curve=include_curve,
-            warm_idle_timeout=warm_timeout,
-        )
-        content: list[dict[str, Any]] = [
-            {"type": "text", "text": _compact_json(compact_meta)}
-        ]
-        if return_image and b64:
-            mime = inline_mime or ("image/png" if res_dict.get("image_format") == "png" else "image/jpeg")
-            content.append({"type": "image", "data": b64, "mimeType": mime})
-        return {"content": content}
-
-    if name == "camera_focus":
-        keep_warm = bool(_arg(args, "keep_warm", False))
-        include_curve = bool(_arg(args, "include_focus_curve", False))
-        focus_pos = resolve_focus_position(args.get("focus_pos"))
-        if use_daemon:
-            if session is not None:
-                session.close_if_open()
-            params = {
-                "resolution": _arg(args, "resolution", "720p"),
-                "focus_mode": "manual" if focus_pos is not None else _arg(args, "mode", "auto"),
-                "position": focus_pos,
-                "focus_roi": args.get("focus_roi"),
-                "close_after": not keep_warm,
-            }
-            res_dict = client.call("focus", params)
-            if keep_warm:
-                res_dict.setdefault("warm_session", True)
-        elif session is not None:
-            cfg, resolved_pos = _build_direct_config(args, default_res="720p")
-            res_dict = session.focus(cfg, focus_pos=resolved_pos, keep_warm=keep_warm)
-        else:
-            cfg, resolved_pos = _build_direct_config(args, default_res="720p")
-            with IMX415Camera(cfg) as cam:
-                fres = cam.set_focus(resolved_pos) if resolved_pos is not None else cam.autofocus(cfg.focus)
-                sensor_id = cam.topology.sensor_i2c_id if cam.topology else "5-0037"
-            vcm_pd = cam.vcm_powered_down
-            time.sleep(0.08)
-            res_dict = fres.as_dict()
-            res_dict["vcm_powered_down"] = vcm_pd
-            res_dict["sensor_power_after"] = read_sensor_runtime_status(sensor_id)
-        compact_focus = _compact_focus(res_dict, include_curve=include_curve)
-        return {"content": [{"type": "text", "text": _compact_json(compact_focus)}]}
-
-    if name == "camera_burst":
-        out_dir = _arg(args, "output_dir", "") or str(
-            Path(tempfile.gettempdir()) / f"tspi_cam_burst_{int(time.time() * 1000)}"
-        )
-        count = int(_arg(args, "count", 3))
-        interval_ms = int(_arg(args, "interval_ms", 200))
-        prefix = str(_arg(args, "prefix", "burst"))
-        keep_warm = bool(_arg(args, "keep_warm", False))
-
-        if use_daemon:
-            if session is not None:
-                session.close_if_open()
-            focus_pos = resolve_focus_position(args.get("focus_pos"))
-            focus_mode = str(_arg(args, "focus_mode", "auto"))
-            if focus_pos is not None and focus_mode == "auto":
-                focus_mode = "manual"
-            params = {k: v for k, v in args.items() if v is not None}
-            params.update(
-                {
-                    "rotation": _effective_mcp_rotation(args),
-                    "focus_mode": focus_mode,
-                    "focus_pos": focus_pos,
-                    "output_dir": out_dir,
-                    "count": count,
-                    "interval_ms": interval_ms,
-                    "prefix": prefix,
-                    "close_after": not keep_warm,
-                }
-            )
-            timeout = max(60.0, count * (max(0, interval_ms) / 1000.0 + 2.0) + 20.0)
-            res_dict = client.call("burst", params, timeout_sec=timeout)
-            if keep_warm:
-                res_dict.setdefault("warm_session", True)
-        elif session is not None:
-            cfg, _ = _build_direct_config(args)
-            res_dict = session.burst(
-                cfg,
-                output_dir=out_dir,
-                count=count,
-                interval_ms=interval_ms,
-                prefix=prefix,
-                keep_warm=keep_warm,
-            )
-        else:
-            cfg, _ = _build_direct_config(args)
-            frames = IMX415Camera(cfg).capture_burst(
-                output_dir=out_dir,
-                count=count,
-                interval_ms=interval_ms,
-                prefix=prefix,
-                close_after=True,
-            )
-            res_dict = {"count": len(frames), "frames": [f.as_dict() for f in frames]}
-
-        compact_frames = [
-            _compact_capture(f, include_curve=False)
-            for f in (res_dict.get("frames") or [])
-            if isinstance(f, dict)
-        ]
-        payload: dict[str, Any] = {
-            "count": res_dict.get("count", len(compact_frames)),
-            "frames": compact_frames,
-        }
-        if res_dict.get("warm_session"):
-            payload["warm_session"] = True
-            if "warm_idle_timeout_sec" in res_dict:
-                payload["warm_idle_timeout_sec"] = res_dict["warm_idle_timeout_sec"]
-        return {"content": [{"type": "text", "text": _compact_json(payload)}]}
-
-    if name == "camera_record_video":
-        out_video = _arg(args, "output_path", "")
-        if not out_video:
-            raise ValueError("camera_record_video requires 'output_path'")
-        duration_sec = float(_arg(args, "duration_sec", 5.0))
-        focus_pos = resolve_focus_position(args.get("focus_pos"))
-        focus_mode = str(_arg(args, "focus_mode", "auto"))
-        if focus_pos is not None and focus_mode == "auto":
-            focus_mode = "manual"
-
-        if use_daemon:
-            if session is not None:
-                session.close_if_open()
-            params = {k: v for k, v in args.items() if v is not None}
-            params["output_path"] = str(out_video)
-            params["rotation"] = _effective_mcp_rotation(args)
-            params["focus_mode"] = focus_mode
-            params["focus_pos"] = focus_pos
-            timeout = max(60.0, duration_sec * 3.0 + 30.0)
-            res_dict = client.call("video", params, timeout_sec=timeout)
-        elif session is not None:
-            cfg, _ = _build_direct_config(
-                {**args, "focus_mode": focus_mode, "focus_pos": focus_pos}
-            )
-            res_dict = session.record_video(
-                cfg,
-                output_path=str(out_video),
-                duration_sec=duration_sec,
-                codec=str(_arg(args, "codec", "h264")),
-                bitrate_kbps=int(_arg(args, "bitrate_kbps", 8000)),
-            )
-        else:
-            cfg, _ = _build_direct_config(
-                {**args, "focus_mode": focus_mode, "focus_pos": focus_pos}
-            )
-            res = IMX415Camera(cfg).record_video(
-                output_path=str(out_video),
-                duration_sec=duration_sec,
-                codec=str(_arg(args, "codec", "h264")),  # type: ignore[arg-type]
-                bitrate_kbps=int(_arg(args, "bitrate_kbps", 8000)),
-            )
-            res_dict = res.as_dict()
-        if isinstance(res_dict.get("focus"), dict):
-            res_dict["focus"] = _compact_focus(res_dict["focus"], include_curve=False)
-        return {"content": [{"type": "text", "text": _compact_json(res_dict)}]}
-
-    raise ValueError(f"Unknown MCP tool: {name}")
+    return handler(args, client, client.is_available(), session)
 
 
 def handle_jsonrpc_message(

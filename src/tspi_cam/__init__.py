@@ -9,11 +9,15 @@ from .config import (
     FOCUS_PRESETS,
     FocusConfig,
     FocusResult,
+    PACKAGE_VERSION,
     RESOLUTION_PRESETS,
     VideoResult,
     compute_zoom_crop,
     fps_to_vblank,
+    get_default_rotation,
     parse_resolution,
+    resolve_focus_position,
+    set_default_rotation,
     vblank_to_fps,
 )
 from .daemon import CameraDaemon, DaemonClient
@@ -57,8 +61,11 @@ __all__ = [
     "compute_zoom_crop",
     "discover_camera",
     "fps_to_vblank",
+    "get_default_rotation",
     "parse_resolution",
+    "resolve_focus_position",
+    "set_default_rotation",
     "vblank_to_fps",
 ]
 
-__version__ = "0.3.0"
+__version__ = PACKAGE_VERSION

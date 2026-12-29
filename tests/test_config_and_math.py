@@ -170,6 +170,46 @@ class TestResolutionAndCropMath(unittest.TestCase):
         with self.assertRaises(ValueError):
             CameraConfig(exposure=ExposureConfig(exposure=9999)).validated()
 
+        # Non-finite floats (NaN/Inf) and non-integer/bool numeric values must raise ValueError
+        for bad_val in (float("nan"), float("inf"), float("-inf")):
+            with self.assertRaises(ValueError):
+                compute_zoom_crop(bad_val)
+            with self.assertRaises(ValueError):
+                fps_to_vblank(bad_val)
+            with self.assertRaises(ValueError):
+                CameraConfig(lock_timeout_sec=bad_val).validated()
+            with self.assertRaises(ValueError):
+                CameraConfig(exposure=ExposureConfig(ae_stable_delta=bad_val)).validated()
+            with self.assertRaises(ValueError):
+                CameraConfig(crop_roi=(bad_val, 0.0, 0.5, 0.5)).validated()
+
+    def test_camera_config_from_mapping_strict_and_lenient(self) -> None:
+        base = CameraConfig(width=1280, height=720, zoom=2.0, rotation=90).validated()
+        # Lenient mode treats explicit None as omitted (inherits from base/defaults)
+        cfg_lenient = CameraConfig.from_mapping(
+            {"zoom": None, "fps": None, "rotation": None, "focus_mode": None, "focus_pos": "macro"},
+            base=base,
+            strict=False,
+        )
+        self.assertEqual((cfg_lenient.width, cfg_lenient.height), (1280, 720))
+        self.assertEqual(cfg_lenient.zoom, 2.0)
+        self.assertEqual(cfg_lenient.rotation, 90)
+        self.assertEqual(cfg_lenient.focus.mode, "manual")
+        self.assertEqual(cfg_lenient.focus.position, 860)
+
+        # Strict mode rejects explicit None on numeric/enum fields, non-int floats, NaN, and half width/height
+        for bad in (
+            {"zoom": None},
+            {"fps": float("nan")},
+            {"rotation": 90.5},
+            {"rotation": True},
+            {"width": 1280},
+            {"image_format": 123},
+            {"crop_roi": [0.0, 0.0, float("inf"), 0.5]},
+        ):
+            with self.assertRaises(ValueError, msg=f"Expected ValueError for {bad!r}"):
+                CameraConfig.from_mapping(bad, strict=True)
+
     def test_sharpness_metric_distinguishes_focus(self) -> None:
         w, h = 160, 120
         flat_y = bytes([120] * (w * h))
