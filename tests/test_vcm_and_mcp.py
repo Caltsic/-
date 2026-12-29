@@ -549,6 +549,107 @@ class TestDaemonConfigAndCLI(unittest.TestCase):
         with self.assertRaises(ValueError):
             _config_from_params({"rotation": False}, base)
 
+    def test_daemon_malformed_params_never_open_camera_and_errors_never_leak_session(self) -> None:
+        from tspi_cam.daemon import CameraDaemon
+
+        class _FakeDaemonCam:
+            def __init__(self) -> None:
+                self.config = CameraConfig().validated()
+                self.is_open = False
+                self.open_calls = 0
+                self.close_calls = 0
+                self.fail_on: str | None = None
+
+            def open(self) -> None:
+                self.open_calls += 1
+                self.is_open = True
+
+            def close(self) -> None:
+                self.close_calls += 1
+                self.is_open = False
+
+            def snap(self, **kwargs):
+                if self.fail_on == "snap":
+                    raise RuntimeError("boom snap")
+                raise AssertionError("snap should not have been called")
+
+            def capture_burst(self, **kwargs):
+                if self.fail_on == "burst":
+                    raise RuntimeError("boom burst")
+                raise AssertionError("capture_burst should not have been called")
+
+            def autofocus(self, *args, **kwargs):
+                if self.fail_on == "focus":
+                    raise RuntimeError("boom focus")
+                raise AssertionError("autofocus should not have been called")
+
+            def set_focus(self, *args, **kwargs):
+                if self.fail_on == "focus":
+                    raise RuntimeError("boom set_focus")
+                raise AssertionError("set_focus should not have been called")
+
+            def record_video(self, **kwargs):
+                raise AssertionError("record_video should not have been called")
+
+        daemon = CameraDaemon(socket_path="/tmp/tspi-test-never-bound.sock", idle_timeout_sec=5.0)
+        fake = _FakeDaemonCam()
+        daemon._cam = fake  # type: ignore[assignment]
+
+        # 1. Malformed capture/burst/focus/video params MUST raise BEFORE opening the camera
+        for req in (
+            {"method": "capture", "params": {"max_inline_bytes": "bad", "close_after": True}},
+            {"method": "capture", "params": {"inline_max_width": 12.5}},
+            {"method": "burst", "params": {"output_dir": "/tmp/x", "count": 0}},
+            {"method": "burst", "params": {"output_dir": "/tmp/x", "interval_ms": -1}},
+            {"method": "focus", "params": {"position": "bad_preset"}},
+            {"method": "video", "params": {"output_path": "/tmp/a.mp4", "duration_sec": 0}},
+            {"method": "video", "params": {"output_path": "/tmp/a.mp4", "codec": "vp9"}},
+        ):
+            with self.assertRaises(ValueError):
+                daemon._handle_request(req)
+            self.assertEqual(fake.open_calls, 0, msg=f"Camera opened on malformed req: {req}")
+            self.assertFalse(fake.is_open)
+            self.assertEqual(daemon._last_activity, 0.0)
+
+        # 2. Freshly opened capture/burst/focus raising mid-operation MUST close immediately (0 idle power)
+        for fail_kind, req in (
+            ("snap", {"method": "capture", "params": {"close_after": False}}),
+            ("burst", {"method": "burst", "params": {"output_dir": "/tmp/x", "close_after": False}}),
+            ("focus", {"method": "focus", "params": {"close_after": True}}),
+            ("focus", {"method": "focus", "params": {"close_after": False}}),
+        ):
+            fake.fail_on = fail_kind
+            prev_opens = fake.open_calls
+            prev_closes = fake.close_calls
+            with self.assertRaises(RuntimeError):
+                daemon._handle_request(req)
+            self.assertEqual(fake.open_calls, prev_opens + 1)
+            self.assertEqual(fake.close_calls, prev_closes + 1)
+            self.assertFalse(fake.is_open, msg=f"Leaked open session after error on {req}")
+            self.assertEqual(daemon._last_activity, 0.0)
+
+        # 3. Already-open session: error with close_after=False refreshes _last_activity for watchdog;
+        # error with close_after=True closes immediately.
+        daemon._handle_request({"method": "open", "params": {}})
+        self.assertTrue(fake.is_open)
+        self.assertGreater(daemon._last_activity, 0.0)
+        daemon._last_activity = 0.0  # Simulate pre-existing open camera without activity stamp
+        fake.fail_on = "snap"
+        with self.assertRaises(RuntimeError):
+            daemon._handle_request({"method": "capture", "params": {"close_after": False}})
+        self.assertTrue(fake.is_open)
+        self.assertGreater(daemon._last_activity, 0.0)
+
+        fake.fail_on = "focus"
+        with self.assertRaises(RuntimeError):
+            daemon._handle_request({"method": "focus", "params": {"close_after": True}})
+        self.assertFalse(fake.is_open)
+        self.assertEqual(daemon._last_activity, 0.0)
+
+        # 4. Non-finite idle_timeout_sec rejected
+        with self.assertRaises(ValueError):
+            CameraDaemon(socket_path="/tmp/tspi-test-never-bound.sock", idle_timeout_sec=float("inf"))
+
     def test_cli_burst_resolves_focus_preset(self) -> None:
         parser = build_parser()
         args = parser.parse_args(["burst", "--dir", "/tmp/b", "--focus-pos", "macro", "--res", "720p"])

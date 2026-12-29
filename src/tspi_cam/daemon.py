@@ -19,6 +19,7 @@ from .config import (
     _coerce_finite_float,
     _coerce_int,
     get_default_rotation,
+    resolve_focus_position,
 )
 from .discovery import read_sensor_runtime_status
 from .exceptions import DaemonError
@@ -95,6 +96,10 @@ def _probe_existing_socket(sock_path: Path) -> None:
         probe.close()
 
 
+def _reject_nonfinite_json(token: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant not allowed: {token}")
+
+
 class CameraDaemon:
     """Phone-camera style warm daemon: instant subsequent captures + auto-sleep on idle."""
 
@@ -104,7 +109,7 @@ class CameraDaemon:
         idle_timeout_sec: float = 15.0,
     ) -> None:
         self.socket_path = resolve_socket_path(socket_path)
-        self.idle_timeout_sec = max(1.0, float(idle_timeout_sec))
+        self.idle_timeout_sec = max(1.0, _coerce_finite_float(idle_timeout_sec, "idle_timeout_sec"))
         self._session_base_config = CameraConfig().validated()
         self._cam = IMX415Camera(self._session_base_config)
         self._mu = threading.Lock()
@@ -112,12 +117,24 @@ class CameraDaemon:
         self._stop_evt = threading.Event()
         self._sock: socket.socket | None = None
 
+    def _open_camera_locked(self) -> None:
+        self._cam.open()
+        self._last_activity = time.monotonic()
+
+    def _cleanup_after_error_locked(self, was_open: bool, close_after: bool) -> None:
+        if (not was_open or close_after) and self._cam.is_open:
+            self._cam.close()
+            self._last_activity = 0.0
+        elif self._cam.is_open:
+            self._last_activity = time.monotonic()
+
     def _sleep_camera_locked(self, force_vcm_pd: bool = True) -> dict[str, Any]:
         was_open = self._cam.is_open
         sensor_id = self._cam.topology.sensor_i2c_id if self._cam.topology else "5-0037"
 
         if was_open:
             self._cam.close()
+            self._last_activity = 0.0
             vcm_pd = self._cam.vcm_powered_down
             time.sleep(0.08)
             pm = read_sensor_runtime_status(sensor_id)
@@ -210,8 +227,7 @@ class CameraDaemon:
                 cfg = _config_from_params(params, CameraConfig())
                 self._session_base_config = cfg
                 self._cam.config = cfg
-                self._cam.open()
-                self._last_activity = time.monotonic()
+                self._open_camera_locked()
                 return {
                     "ok": True,
                     "result": {
@@ -222,9 +238,6 @@ class CameraDaemon:
 
             if method == "capture":
                 cfg = _config_from_params(params, self._session_base_config)
-                self._cam.config = cfg
-                if not self._cam.is_open:
-                    self._cam.open()
                 raw_max_inline = params.get("max_inline_bytes")
                 max_inline = (
                     _coerce_int(raw_max_inline, "max_inline_bytes")
@@ -233,38 +246,55 @@ class CameraDaemon:
                 )
                 raw_inline_w = params.get("inline_max_width")
                 inline_w = _coerce_int(raw_inline_w, "inline_max_width") if raw_inline_w is not None else 1280
-                cap_res = self._cam.snap(
-                    output_path=params.get("output_path"),
-                    include_base64=bool(params.get("include_base64", False)),
-                    max_inline_bytes=max_inline,
-                    inline_max_width=inline_w,
-                    close_after=bool(params.get("close_after", False)),
-                )
-                if self._cam.is_open:
-                    self._last_activity = time.monotonic()
+                include_base64 = bool(params.get("include_base64", False))
+                close_after = bool(params.get("close_after", False))
+                was_open = self._cam.is_open
+                self._cam.config = cfg
+                try:
+                    if not was_open:
+                        self._open_camera_locked()
+                    cap_res = self._cam.snap(
+                        output_path=params.get("output_path"),
+                        include_base64=include_base64,
+                        max_inline_bytes=max_inline,
+                        inline_max_width=inline_w,
+                        close_after=close_after,
+                    )
+                except BaseException:
+                    self._cleanup_after_error_locked(was_open, close_after)
+                    raise
+                self._last_activity = time.monotonic() if self._cam.is_open else 0.0
                 return {"ok": True, "result": cap_res.as_dict()}
 
             if method == "burst":
                 if not params.get("output_dir"):
                     return {"ok": False, "error": "burst requires 'output_dir'"}
                 cfg = _config_from_params(params, self._session_base_config)
-                self._cam.config = cfg
                 close_after = bool(params.get("close_after", True))
                 raw_count = params.get("count")
                 count = _coerce_int(raw_count, "count") if raw_count is not None else 3
+                if count < 1:
+                    raise ValueError(f"count must be >= 1, got {count}")
                 raw_interval = params.get("interval_ms")
                 interval_ms = _coerce_int(raw_interval, "interval_ms") if raw_interval is not None else 200
-                if not self._cam.is_open:
-                    self._cam.open()
-                frames = self._cam.capture_burst(
-                    output_dir=str(params["output_dir"]),
-                    count=count,
-                    interval_ms=interval_ms,
-                    prefix=str(params.get("prefix", "burst")),
-                    close_after=close_after,
-                )
-                if self._cam.is_open:
-                    self._last_activity = time.monotonic()
+                if interval_ms < 0:
+                    raise ValueError(f"interval_ms must be >= 0, got {interval_ms}")
+                was_open = self._cam.is_open
+                self._cam.config = cfg
+                try:
+                    if not was_open:
+                        self._open_camera_locked()
+                    frames = self._cam.capture_burst(
+                        output_dir=str(params["output_dir"]),
+                        count=count,
+                        interval_ms=interval_ms,
+                        prefix=str(params.get("prefix", "burst")),
+                        close_after=close_after,
+                    )
+                except BaseException:
+                    self._cleanup_after_error_locked(was_open, close_after)
+                    raise
+                self._last_activity = time.monotonic() if self._cam.is_open else 0.0
                 return {
                     "ok": True,
                     "result": {
@@ -275,19 +305,27 @@ class CameraDaemon:
 
             if method == "focus":
                 cfg = _config_from_params(params, self._session_base_config)
-                if "resolution" not in params and "width" not in params and not self._cam.is_open:
+                target_pos_raw = params.get("position", params.get("focus_pos"))
+                target_pos = resolve_focus_position(target_pos_raw) if target_pos_raw is not None else None
+                close_after = bool(params.get("close_after", False))
+                was_open = self._cam.is_open
+                if "resolution" not in params and "width" not in params and not was_open:
                     cfg.width, cfg.height = 1280, 720
                 self._cam.config = cfg
-                if not self._cam.is_open:
-                    self._cam.open()
-                target_pos = params.get("position", params.get("focus_pos"))
-                if target_pos is not None:
-                    fres = self._cam.set_focus(target_pos)
-                else:
-                    fres = self._cam.autofocus(cfg.focus)
-                if bool(params.get("close_after", False)):
+                try:
+                    if not was_open:
+                        self._open_camera_locked()
+                    if target_pos is not None:
+                        fres = self._cam.set_focus(target_pos)
+                    else:
+                        fres = self._cam.autofocus(cfg.focus)
+                except BaseException:
+                    self._cleanup_after_error_locked(was_open, close_after)
+                    raise
+                if close_after:
                     self._cam.close()
-                else:
+                    self._last_activity = 0.0
+                elif self._cam.is_open:
                     self._last_activity = time.monotonic()
                 return {"ok": True, "result": fres.as_dict()}
 
@@ -297,15 +335,23 @@ class CameraDaemon:
                 cfg = _config_from_params(params, self._session_base_config)
                 raw_dur = params.get("duration_sec")
                 duration_sec = _coerce_finite_float(raw_dur, "duration_sec") if raw_dur is not None else 5.0
+                if duration_sec <= 0:
+                    raise ValueError(f"duration_sec must be > 0, got {duration_sec!r}")
                 raw_br = params.get("bitrate_kbps")
                 bitrate_kbps = _coerce_int(raw_br, "bitrate_kbps") if raw_br is not None else 8000
+                if bitrate_kbps <= 0:
+                    raise ValueError(f"bitrate_kbps must be > 0, got {bitrate_kbps!r}")
+                codec = params.get("codec", "h264")
+                if not isinstance(codec, str) or codec not in ("h264", "h265"):
+                    raise ValueError(f"codec must be 'h264' or 'h265', got {codec!r}")
                 self._cam.config = cfg
                 if self._cam.is_open:
                     self._cam.close()
+                    self._last_activity = 0.0
                 vres = self._cam.record_video(
                     output_path=str(params["output_path"]),
                     duration_sec=duration_sec,
-                    codec=params.get("codec", "h264"),
+                    codec=codec,  # type: ignore[arg-type]
                     bitrate_kbps=bitrate_kbps,
                 )
                 return {"ok": True, "result": vres.as_dict()}
@@ -355,7 +401,7 @@ class CameraDaemon:
                         raw = raw_bytes.decode("utf-8").strip()
                         if not raw:
                             continue
-                        req = json.loads(raw)
+                        req = json.loads(raw, parse_constant=_reject_nonfinite_json)
                         conn.settimeout(60.0)
                         resp = self._handle_request(req)
                     except Exception as exc:
