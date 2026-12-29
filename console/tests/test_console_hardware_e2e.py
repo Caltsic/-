@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import math
 import os
 import tempfile
 import threading
@@ -22,6 +23,50 @@ def _read_vcm_hw_state() -> tuple[int, bool]:
     with DW9714VCM(bus=5, addr=0x0C, power_down_on_close=False) as vcm:
         st = vcm.read_state()
         return st.position, st.moving
+
+
+def _decode_jpeg_stats(data: bytes) -> tuple[int, int, int, int, float, float]:
+    """Decode JPEG via GStreamer and return (width, height, min, max, mean, std)."""
+    import gi  # type: ignore
+
+    gi.require_version("Gst", "1.0")
+    from gi.repository import Gst  # type: ignore
+
+    Gst.init(None)
+    pipe = Gst.parse_launch(
+        "appsrc name=s format=time ! jpegdec ! videoconvert ! video/x-raw,format=GRAY8 ! appsink name=k sync=false"
+    )
+    try:
+        src = pipe.get_by_name("s")
+        sink = pipe.get_by_name("k")
+        if pipe.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE:
+            raise AssertionError("Failed to start jpegdec pipeline")
+        src.emit("push-buffer", Gst.Buffer.new_wrapped(data))
+        src.emit("end-of-stream")
+        sample = sink.emit("try-pull-sample", 8 * Gst.SECOND)
+        if sample is None:
+            raise AssertionError(f"jpegdec failed to decode console JPEG ({len(data)} bytes)")
+        caps = sample.get_caps().get_structure(0)
+        ok_w, w = caps.get_int("width")
+        ok_h, h = caps.get_int("height")
+        if not (ok_w and ok_h):
+            raise AssertionError("Decoded JPEG missing width/height caps")
+        buf = sample.get_buffer()
+        ok_m, info = buf.map(Gst.MapFlags.READ)
+        if not ok_m:
+            raise AssertionError("Failed to map decoded JPEG buffer")
+        try:
+            raw = bytes(info.data)
+        finally:
+            buf.unmap(info)
+        step = max(1, len(raw) // 10000)
+        pts = raw[::step]
+        mn, mx = min(pts), max(pts)
+        mean = sum(pts) / len(pts)
+        std = math.sqrt(sum((p - mean) ** 2 for p in pts) / len(pts))
+        return int(w), int(h), int(mn), int(mx), float(mean), float(std)
+    finally:
+        pipe.set_state(Gst.State.NULL)
 
 
 @unittest.skipUnless(HAS_HARDWARE, "Requires RK3576 board with IMX415 MIPI-CSI camera")
@@ -91,6 +136,11 @@ class TestConsoleHardwareE2E(unittest.TestCase):
         self.assertEqual(st_m, 200)
         self.assertIn("image/jpeg", hdrs_m["content-type"])
         self.assertTrue(jpeg.startswith(b"\xff\xd8") and jpeg.endswith(b"\xff\xd9"))
+        dw, dh, mn, mx, mean, std = _decode_jpeg_stats(jpeg)
+        self.assertEqual((dw, dh), (1920, 1080))
+        self.assertGreater(mx, mn, msg="Console captured JPEG decoded to flat gray")
+        if mean >= 10.0:
+            self.assertGreaterEqual(std, 1.0, msg=f"Console captured JPEG has low variance std={std:.2f}")
         self.assertEqual(_read_vcm_hw_state(), (0, False))
 
     def test_03_live_mjpeg_preview_and_auto_powerdown_on_disconnect(self) -> None:
@@ -113,6 +163,16 @@ class TestConsoleHardwareE2E(unittest.TestCase):
                 buf.extend(chunk)
                 frames_seen = buf.count(b"\xff\xd8")
             self.assertGreaterEqual(frames_seen, 3, msg=f"Expected >=3 live JPEG frames, saw {frames_seen}")
+            # Extract first complete JPEG frame from the multipart MJPEG buffer and verify pixels
+            soi = buf.find(b"\xff\xd8")
+            eoi = buf.find(b"\xff\xd9", soi + 2) if soi >= 0 else -1
+            self.assertGreater(eoi, soi, msg="No complete JPEG frame found in MJPEG stream")
+            live_frame = bytes(buf[soi : eoi + 2])
+            lw, lh, lmn, lmx, lmean, lstd = _decode_jpeg_stats(live_frame)
+            self.assertEqual((lw, lh), (1280, 720))
+            self.assertGreater(lmx, lmn, msg="Live MJPEG frame decoded to flat gray")
+            if lmean >= 10.0:
+                self.assertGreaterEqual(lstd, 1.0, msg=f"Live MJPEG frame has low variance std={lstd:.2f}")
         finally:
             if resp is not None:
                 resp.close()

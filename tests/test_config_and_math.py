@@ -22,7 +22,7 @@ from tspi_cam.config import (
     vblank_to_fps,
 )
 from tspi_cam.discovery import is_rkaiq_running
-from tspi_cam.encoder import _atomic_write, probe_mp4_info, record_hardware_video
+from tspi_cam.encoder import _allow_mpp_jpeg, _atomic_write, encode_nv12_frame, probe_mp4_info, record_hardware_video
 from tspi_cam.exceptions import EncoderError
 
 
@@ -217,6 +217,55 @@ class TestResolutionAndCropMath(unittest.TestCase):
             with mock.patch("tspi_cam.encoder.shutil.which", return_value="/usr/bin/gst-launch-1.0"):
                 with self.assertRaises(EncoderError):
                     record_hardware_video("/dev/video42 ! fakesink", Path(td) / "a.mp4", 640, 480, 15, 1.0)
+
+    def test_allow_mpp_jpeg_defaults_off_and_sub_pipeline_skips_mpp(self) -> None:
+        import os
+        from unittest import mock
+
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("TSPI_CAM_ALLOW_MPP_JPEG", None)
+            self.assertFalse(_allow_mpp_jpeg())
+
+            # Subprocess fallback MUST NOT invoke mppjpegenc even if installed, unless opted in;
+            # and rotated downscale must scale BEFORE videoflip to pre-rotation dimensions.
+            seen_pipelines: list[list[str]] = []
+
+            def fake_run(pipeline: list[str], timeout_sec: float) -> tuple[int, str, str]:
+                seen_pipelines.append(pipeline)
+                out_arg = [tok for tok in pipeline if tok.startswith("location=")][-1]
+                Path(out_arg.split("=", 1)[1]).write_bytes(b"\xff\xd8\xff\xd9")
+                return 0, "", ""
+
+            nv12 = bytes(32 * 16 * 3 // 2)
+            with (
+                mock.patch("tspi_cam.encoder._encode_nv12_via_gi", return_value=None),
+                mock.patch("tspi_cam.encoder.shutil.which", return_value="/usr/bin/gst-launch-1.0"),
+                mock.patch("tspi_cam.encoder._has_gst_element", return_value=True),
+                mock.patch("tspi_cam.encoder._run_gst_subprocess", side_effect=fake_run),
+            ):
+                out = encode_nv12_frame(
+                    nv12,
+                    32,
+                    16,
+                    32,
+                    output_format="jpeg",
+                    rotation=90,
+                    target_width=8,
+                    target_height=16,
+                )
+            self.assertEqual(out, b"\xff\xd8\xff\xd9")
+            self.assertEqual(len(seen_pipelines), 1)
+            pipe = seen_pipelines[0]
+            self.assertNotIn("mppjpegenc", pipe)
+            self.assertIn("jpegenc", pipe)
+            # Pre-rotation downscale: (target_height=16, target_width=8) before videoflip
+            self.assertIn("video/x-raw,width=16,height=8", pipe)
+            self.assertLess(pipe.index("videoscale"), pipe.index("videoflip"))
+
+        with mock.patch.dict(os.environ, {"TSPI_CAM_ALLOW_MPP_JPEG": "1"}):
+            self.assertTrue(_allow_mpp_jpeg())
+        with mock.patch.dict(os.environ, {"TSPI_CAM_ALLOW_MPP_JPEG": "0"}):
+            self.assertFalse(_allow_mpp_jpeg())
 
 
 if __name__ == "__main__":

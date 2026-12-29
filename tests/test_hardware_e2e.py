@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 import os
 import signal
 import socket
@@ -59,8 +60,126 @@ def _read_vcm_hw_state() -> tuple[int, bool]:
         return st.position, st.moving
 
 
+def _gray_sample_stats(raw: bytes) -> tuple[int, int, float, float]:
+    """Compute (min, max, mean, std) over ~10k evenly sampled GRAY8 pixels."""
+    if not raw:
+        return 0, 0, 0.0, 0.0
+    step = max(1, len(raw) // 10000)
+    pts = raw[::step]
+    mn = min(pts)
+    mx = max(pts)
+    mean = sum(pts) / len(pts)
+    std = math.sqrt(sum((p - mean) ** 2 for p in pts) / len(pts))
+    return int(mn), int(mx), float(mean), float(std)
+
+
+def _decode_image_stats(data: bytes, fmt: str = "jpeg") -> tuple[int, int, int, int, float, float]:
+    """Decode JPEG/PNG via GStreamer and return (width, height, min, max, mean, std).
+
+    Raises AssertionError if the compressed stream is corrupt/undecodable (e.g. RK3576
+    mppjpegenc broken entropy streams that have valid headers yet fail jpegdec).
+    """
+    import gi  # type: ignore
+
+    gi.require_version("Gst", "1.0")
+    from gi.repository import Gst  # type: ignore
+
+    Gst.init(None)
+    decoder = "pngdec" if fmt == "png" else "jpegdec"
+    pipe = Gst.parse_launch(
+        f"appsrc name=s format=time ! {decoder} ! videoconvert ! video/x-raw,format=GRAY8 ! appsink name=k sync=false"
+    )
+    try:
+        src = pipe.get_by_name("s")
+        sink = pipe.get_by_name("k")
+        if pipe.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE:
+            raise AssertionError(f"Failed to start {decoder} verification pipeline")
+        src.emit("push-buffer", Gst.Buffer.new_wrapped(data))
+        src.emit("end-of-stream")
+        sample = sink.emit("try-pull-sample", 8 * Gst.SECOND)
+        if sample is None:
+            raise AssertionError(f"{decoder} failed to decode {fmt} payload ({len(data)} bytes)")
+        caps = sample.get_caps().get_structure(0)
+        ok_w, w = caps.get_int("width")
+        ok_h, h = caps.get_int("height")
+        if not (ok_w and ok_h):
+            raise AssertionError(f"Decoded {fmt} sample missing width/height caps")
+        buf = sample.get_buffer()
+        ok_m, info = buf.map(Gst.MapFlags.READ)
+        if not ok_m:
+            raise AssertionError(f"Failed to map decoded {fmt} buffer")
+        try:
+            mn, mx, mean, std = _gray_sample_stats(bytes(info.data))
+        finally:
+            buf.unmap(info)
+        return int(w), int(h), mn, mx, mean, std
+    finally:
+        pipe.set_state(Gst.State.NULL)
+
+
+def _decode_mp4_frame_stats(mp4_path: Path) -> tuple[int, int, int, int, float, float]:
+    """Decode the first video frame from an MP4 file and return (w, h, min, max, mean, std)."""
+    import gi  # type: ignore
+
+    gi.require_version("Gst", "1.0")
+    from gi.repository import Gst  # type: ignore
+
+    Gst.init(None)
+    pipe = Gst.parse_launch(
+        "filesrc name=src ! decodebin ! videoconvert ! video/x-raw,format=GRAY8 ! appsink name=k sync=false max-buffers=1"
+    )
+    try:
+        src = pipe.get_by_name("src")
+        sink = pipe.get_by_name("k")
+        src.set_property("location", str(mp4_path))
+        if pipe.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE:
+            raise AssertionError(f"Failed to start MP4 decode pipeline for {mp4_path}")
+        sample = sink.emit("try-pull-sample", 10 * Gst.SECOND)
+        if sample is None:
+            raise AssertionError(f"Failed to decode any video frame from {mp4_path}")
+        caps = sample.get_caps().get_structure(0)
+        ok_w, w = caps.get_int("width")
+        ok_h, h = caps.get_int("height")
+        if not (ok_w and ok_h):
+            raise AssertionError(f"Decoded MP4 sample missing width/height caps")
+        buf = sample.get_buffer()
+        ok_m, info = buf.map(Gst.MapFlags.READ)
+        if not ok_m:
+            raise AssertionError("Failed to map decoded MP4 frame buffer")
+        try:
+            mn, mx, mean, std = _gray_sample_stats(bytes(info.data))
+        finally:
+            buf.unmap(info)
+        return int(w), int(h), mn, mx, mean, std
+    finally:
+        pipe.set_state(Gst.State.NULL)
+
+
 @unittest.skipUnless(HAS_HARDWARE, "Requires RK3576 board with IMX415 MIPI-CSI camera")
 class TestHardwareE2E(unittest.TestCase):
+    def _assert_decoded_image_valid(
+        self,
+        data: bytes,
+        expected_size: tuple[int, int],
+        *,
+        fmt: str = "jpeg",
+        label: str = "image",
+    ) -> None:
+        w, h, mn, mx, mean, std = _decode_image_stats(data, fmt=fmt)
+        self.assertEqual((w, h), expected_size, msg=f"{label}: decoded size {(w, h)} != {expected_size}")
+        self.assertGreater(mx, mn, msg=f"{label}: decoded frame is flat constant gray (min=max={mn})")
+        if mean >= 10.0:
+            self.assertGreaterEqual(
+                mx - mn,
+                8,
+                msg=f"{label}: suspiciously flat dynamic range (min={mn}, max={mx}, mean={mean:.1f}, std={std:.2f})",
+            )
+            self.assertGreaterEqual(
+                std,
+                1.0,
+                msg=f"{label}: suspiciously low pixel variance (std={std:.2f}, mean={mean:.1f})",
+            )
+
     def test_01_status_and_idle_power(self) -> None:
         st = IMX415Camera.hardware_status()
         self.assertIn("imx415", st["topology"]["sensor_name"])
@@ -80,6 +199,7 @@ class TestHardwareE2E(unittest.TestCase):
             )
             data1 = p_1080.read_bytes()
             self.assertTrue(data1.startswith(b"\xff\xd8") and data1.endswith(b"\xff\xd9"))
+            self._assert_decoded_image_valid(data1, (1920, 1080), fmt="jpeg", label="1080p_af")
             self.assertGreater(r1.size_bytes, 5000)
             self.assertIsNotNone(r1.focus)
             assert r1.focus is not None
@@ -105,6 +225,7 @@ class TestHardwareE2E(unittest.TestCase):
             )
             self.assertEqual((r2.width, r2.height), (3840, 2160))
             self.assertGreater(r2.size_bytes, 20000)
+            self._assert_decoded_image_valid(p_4k.read_bytes(), (3840, 2160), fmt="jpeg", label="4k_infinity")
             self.assertEqual(r2.sensor_power_after, "suspended")
             self.assertTrue(r2.vcm_powered_down)
 
@@ -115,7 +236,9 @@ class TestHardwareE2E(unittest.TestCase):
                 p_jpg,
                 CameraConfig(width=1280, height=720, focus=FocusConfig(mode="off")),
             )
-            self.assertTrue(p_jpg.exists() and p_jpg.read_bytes().startswith(b"\xff\xd8"))
+            jpg_bytes = p_jpg.read_bytes()
+            self.assertTrue(p_jpg.exists() and jpg_bytes.startswith(b"\xff\xd8"))
+            self._assert_decoded_image_valid(jpg_bytes, (1280, 720), fmt="jpeg", label="720p_metachar")
             self.assertEqual(r_jpg.sensor_power_after, "suspended")
 
             p_zoom = Path(td) / "zoom 2x ! (90deg).png"
@@ -134,6 +257,7 @@ class TestHardwareE2E(unittest.TestCase):
             )
             png_bytes = p_zoom.read_bytes()
             self.assertTrue(png_bytes.startswith(b"\x89PNG\r\n\x1a\n"))
+            self._assert_decoded_image_valid(png_bytes, (720, 1280), fmt="png", label="zoom2x_rot90_png")
             self.assertEqual((res.width, res.height), (720, 1280))
             self.assertEqual(res.crop_rect["width"], 1920)
             self.assertEqual(res.sensor_power_after, "suspended")
@@ -160,6 +284,11 @@ class TestHardwareE2E(unittest.TestCase):
                 self.assertEqual((meta["width"], meta["height"]), (1280, 720))
                 self.assertAlmostEqual(meta["fps"], target_fps, delta=1.5)
                 self.assertAlmostEqual(meta["duration_sec"], 2.0, delta=0.35)
+                vw, vh, vmn, vmx, vmean, vstd = _decode_mp4_frame_stats(mp4)
+                self.assertEqual((vw, vh), (1280, 720))
+                self.assertGreater(vmx, vmn, msg=f"MP4 {target_fps}fps decoded frame is flat")
+                if vmean >= 10.0:
+                    self.assertGreaterEqual(vstd, 1.0, msg=f"MP4 {target_fps}fps low variance std={vstd:.2f}")
 
     def test_05_warm_daemon_freshness_speed_resilience_and_auto_sleep(self) -> None:
         sock = f"/tmp/tspi-test-daemon-{os.getpid()}.sock"
@@ -392,11 +521,14 @@ class TestHardwareE2E(unittest.TestCase):
             self.assertEqual(cap_meta["sensor_power_after"], "suspended")
             self.assertEqual(cap_meta["inline_image_mode"], "preview_downscaled")
             self.assertTrue(Path(out_4k).exists())
-            self.assertEqual(_jpeg_dimensions(Path(out_4k).read_bytes()), (2160, 3840))
+            full_4k_bytes = Path(out_4k).read_bytes()
+            self.assertEqual(_jpeg_dimensions(full_4k_bytes), (2160, 3840))
+            self._assert_decoded_image_valid(full_4k_bytes, (2160, 3840), fmt="jpeg", label="mcp_4k_rot90")
             self.assertLessEqual(cap_meta["inline_image_bytes"], 150000)
             # Decoded inline preview MUST preserve 9:16 portrait aspect (720x1280), never squashed!
             preview_bytes = base64.b64decode(cap_blocks[1]["data"])
             self.assertEqual(_jpeg_dimensions(preview_bytes), (720, 1280))
+            self._assert_decoded_image_valid(preview_bytes, (720, 1280), fmt="jpeg", label="mcp_4k_rot90_preview")
 
 
 if __name__ == "__main__":

@@ -188,6 +188,90 @@ class TestVCMAndAutofocus(unittest.TestCase):
         # Only coarse points evaluated (7 points for 0..900 step 150), zero wasted fine steps
         self.assertEqual(res.steps_evaluated, 7)
 
+    def test_cdaf_early_stops_at_infinity_peak_and_converges_on_slow_return(self) -> None:
+        tr = FakeI2CTransport()
+        vcm = DW9714VCM(transport=tr, wake_delay_ms=0).open()
+        w, h = 160, 120
+        uv = bytes([128] * (w * h // 2))
+        seq = 0
+        # Simulate heavy glass lens returning slowly toward pos=0 across 6 grabs
+        effective_pos = 0.0
+
+        def make_frame(eff: float) -> RawFrame:
+            nonlocal seq
+            seq += 1
+            amp = int(round(90.0 * math.exp(-(eff * eff) / (2.0 * 140.0 * 140.0))))
+            hi = 128 + amp
+            lo = 128 - amp
+            y = bytearray(w * h)
+            for r in range(h):
+                for c in range(w):
+                    y[r * w + c] = hi if ((c // 2 + r // 2) % 2 == 0) else lo
+            return RawFrame(bytes(y) + uv, w, h, w, seq, 0.0)
+
+        def grab_lagged() -> RawFrame:
+            nonlocal effective_pos
+            # Viscous exponential creep toward commanded vcm.position
+            effective_pos += (vcm.position - effective_pos) * 0.42
+            return make_frame(effective_pos)
+
+        def discard_lagged() -> tuple[int, float]:
+            nonlocal effective_pos, seq
+            seq += 1
+            effective_pos += (vcm.position - effective_pos) * 0.42
+            return seq, 0.0
+
+        fcfg = FocusConfig(
+            min_pos=0,
+            max_pos=900,
+            coarse_step=150,
+            fine_step=30,
+            settle_ms=0,
+            settle_frames=1,
+            early_stop_drops=2,
+        )
+        res = run_cdaf_autofocus(vcm, grab_lagged, fcfg, discard_frame=discard_lagged)
+        vcm.close()
+
+        # Peak is at pos=0 -> coarse sweep MUST stop at pos=300 (never drag lens to 450+)
+        max_evaluated = max(pt["pos"] for pt in res.sweep_curve)
+        self.assertLessEqual(max_evaluated, 300)
+        self.assertEqual(res.position, 0)
+        self.assertIsNotNone(res.peak_sharpness)
+        self.assertGreaterEqual(res.sharpness, (res.peak_sharpness or 0.0) * 0.90)
+
+    def test_cdaf_lock_convergence_exits_early_on_plateau(self) -> None:
+        tr = FakeI2CTransport()
+        vcm = DW9714VCM(transport=tr, wake_delay_ms=0).open()
+        w, h = 160, 120
+        uv = bytes([128] * (w * h // 2))
+        grabs = 0
+
+        def make_amp_frame(amp: int) -> RawFrame:
+            hi, lo = 128 + amp, 128 - amp
+            y = bytearray(w * h)
+            for r in range(h):
+                for c in range(w):
+                    y[r * w + c] = hi if ((c // 2 + r // 2) % 2 == 0) else lo
+            return RawFrame(bytes(y) + uv, w, h, w, grabs, 0.0)
+
+        def grab_scene_dimmed() -> RawFrame:
+            nonlocal grabs
+            grabs += 1
+            # First frame sharp at pos=0, later scene moves so sharpness plateaus lower
+            if grabs == 1:
+                return make_amp_frame(90)
+            return make_amp_frame(30)
+
+        fcfg = FocusConfig(
+            min_pos=0, max_pos=300, coarse_step=150, fine_step=150, settle_ms=0, settle_frames=1
+        )
+        res = run_cdaf_autofocus(vcm, grab_scene_dimmed, fcfg)
+        vcm.close()
+        # Plateau exit must terminate bounded convergence without spinning all 16 retries
+        self.assertLess(grabs, 20)
+        self.assertEqual(res.position, 0)
+
 
 class TestV4L2ErrorSafety(unittest.TestCase):
     def test_read_frame_does_not_mask_primary_exception_when_qbuf_fails(self) -> None:

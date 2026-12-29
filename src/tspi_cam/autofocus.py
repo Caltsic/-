@@ -185,7 +185,7 @@ def run_cdaf_autofocus(
             best_luma = luma
             best_pos = pos
             drops_after_peak = 0
-        elif early_stop_drops > 0 and idx >= 2 and best_sharp > 10.0:
+        elif early_stop_drops > 0 and idx >= 1 and best_sharp > 10.0:
             if score < best_score * 0.85:
                 drops_after_peak += 1
                 if drops_after_peak >= early_stop_drops:
@@ -229,20 +229,39 @@ def run_cdaf_autofocus(
         final_frame.data, final_frame.width, final_frame.height, final_frame.bytesperline, roi=cfg.roi
     )
 
-    # Mechanical settling sanity check: only retry when scene has real optical contrast
-    # (skip redundant retry on pitch-dark noise floor where luma < 20 and 3DNR slowly decays noise)
-    if best_sharp > 20.0 and final_luma >= 20.0 and final_sharp < best_sharp * 0.85:
-        time.sleep(0.05)
-        if flush_stale is not None:
-            flush_stale()
-        if discard_frame is not None:
-            discard_frame()
-        verify_frame = grab_frame()
-        verify_luma, verify_sharp = evaluate_luma_metrics(
-            verify_frame.data, verify_frame.width, verify_frame.height, verify_frame.bytesperline, roi=cfg.roi
-        )
-        if verify_sharp >= final_sharp:
-            final_luma, final_sharp = verify_luma, verify_sharp
+    # Mechanical settling convergence check: heavy multi-element glass VCM barrels exhibit
+    # viscous return creep (especially returning toward infinity pos=0 under weak spring
+    # force alone). When the scene has real optical contrast (luma >= 20, peak > 20) and
+    # initial lock-on sharpness has not yet recovered to >= 90% of peak, monitor fresh
+    # frames in a bounded loop until focus locks or sharpness plateaus.
+    if best_sharp > 20.0 and final_luma >= 20.0 and final_sharp < best_sharp * 0.90:
+        settle_deadline = time.monotonic() + 0.55
+        prev_sharp = final_sharp
+        stagnant = 0
+        for check_idx in range(16):
+            if time.monotonic() >= settle_deadline:
+                break
+            if flush_stale is not None:
+                flush_stale()
+            verify_frame = grab_frame()
+            verify_luma, verify_sharp = evaluate_luma_metrics(
+                verify_frame.data,
+                verify_frame.width,
+                verify_frame.height,
+                verify_frame.bytesperline,
+                roi=cfg.roi,
+            )
+            if verify_sharp > final_sharp:
+                final_luma, final_sharp = verify_luma, verify_sharp
+            if final_sharp >= best_sharp * 0.90:
+                break
+            if check_idx >= 3 and verify_sharp <= prev_sharp * 1.015:
+                stagnant += 1
+                if stagnant >= 3:
+                    break
+            else:
+                stagnant = 0
+            prev_sharp = max(prev_sharp, verify_sharp)
 
     elapsed_ms = (time.monotonic() - t0) * 1000.0
     curve = [
