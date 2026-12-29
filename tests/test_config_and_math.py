@@ -17,10 +17,13 @@ from tspi_cam.config import (
     SENSOR_MAX_WIDTH,
     compute_zoom_crop,
     fps_to_vblank,
+    get_default_rotation,
     parse_resolution,
     resolve_focus_position,
+    set_default_rotation,
     vblank_to_fps,
 )
+from tspi_cam.lock import _describe_lock_holder
 from tspi_cam.discovery import is_rkaiq_running
 from tspi_cam.encoder import (
     _allow_mpp_jpeg,
@@ -534,6 +537,74 @@ class TestResolutionAndCropMath(unittest.TestCase):
         self.assertEqual(q3, [78, 60, 45])
         self.assertEqual(r3.inline_image_mode, "omitted_too_large")
         self.assertIsNone(r3.base64_data)
+
+    def test_default_rotation_config_and_env_precedence(self) -> None:
+        import json
+        import os
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg_file = Path(td) / "tspi-cam" / "config.json"
+            with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": td}, clear=False):
+                os.environ.pop("TSPI_CAM_DEFAULT_ROTATION", None)
+                with mock.patch("tspi_cam.config.SYSTEM_CONFIG_PATH", Path(td) / "no_sys.json"):
+                    self.assertEqual(get_default_rotation(), 0)
+                    # Preserve arbitrary existing keys when updating default_rotation
+                    cfg_file.parent.mkdir(parents=True, exist_ok=True)
+                    cfg_file.write_text(json.dumps({"note": "keep"}), encoding="utf-8")
+                    saved = set_default_rotation(90)
+                    self.assertEqual(saved, cfg_file)
+                    data = json.loads(cfg_file.read_text(encoding="utf-8"))
+                    self.assertEqual(data["note"], "keep")
+                    self.assertEqual(data["default_rotation"], 90)
+                    self.assertEqual(get_default_rotation(), 90)
+
+                    # Env var overrides saved config file
+                    with mock.patch.dict(os.environ, {"TSPI_CAM_DEFAULT_ROTATION": "270"}):
+                        self.assertEqual(get_default_rotation(), 270)
+
+                    # Invalid rotation raises ValueError
+                    for bad in (45, -90, True):
+                        with self.assertRaises(ValueError):
+                            set_default_rotation(bad)  # type: ignore[arg-type]
+
+                    # Corrupt non-UTF-8 config bytes must not crash get/set_default_rotation
+                    cfg_file.write_bytes(b"\xff\xfe\x00invalid-utf8")
+                    self.assertEqual(get_default_rotation(), 0)
+                    set_default_rotation(180)
+                    self.assertEqual(get_default_rotation(), 180)
+
+    def test_lock_holder_description_reads_proc_cmdline(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            pdir = Path(td) / "16447"
+            pdir.mkdir()
+            (pdir / "cmdline").write_bytes(b"python3\x00/usr/local/bin/tspi-cam-console\x00--port\x008080\x00")
+            (pdir / "comm").write_text("python3\n", encoding="utf-8")
+
+            pdir2 = Path(td) / "999"
+            pdir2.mkdir()
+            (pdir2 / "cmdline").write_bytes(b"python3\x00-u\x00-B\x00-W\x00ignore\x00-m\x00tspi_cam.cli\x00")
+
+            pdir3 = Path(td) / "1001"
+            pdir3.mkdir()
+            (pdir3 / "cmdline").write_bytes(b"python3\x00-u\x00/usr/local/bin/tspi-cam-console\x00")
+
+            orig_path = Path
+
+            def fake_path(arg):
+                if str(arg) == "/proc":
+                    return orig_path(td)
+                return orig_path(arg)
+
+            with mock.patch("tspi_cam.lock.Path", side_effect=fake_path):
+                self.assertEqual(_describe_lock_holder("16447"), "pid 16447 (tspi-cam-console)")
+                self.assertEqual(_describe_lock_holder("999"), "pid 999 (tspi_cam.cli)")
+                self.assertEqual(_describe_lock_holder("1001"), "pid 1001 (tspi-cam-console)")
+                self.assertEqual(_describe_lock_holder("40404"), "pid 40404")
+                self.assertEqual(_describe_lock_holder("\u0661\u0662"), "pid \u0661\u0662")
+                self.assertEqual(_describe_lock_holder(""), "")
 
 
 if __name__ == "__main__":

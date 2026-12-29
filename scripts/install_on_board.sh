@@ -24,8 +24,11 @@ done
 echo "[1/5] Syncing source cleanly to ${INSTALL_ROOT}..."
 mkdir -p "${INSTALL_ROOT}"
 if [ "${REPO_DIR}" != "${INSTALL_ROOT}" ]; then
-    rm -rf "${INSTALL_ROOT}/src" "${INSTALL_ROOT}/tests" "${INSTALL_ROOT}/scripts"
+    rm -rf "${INSTALL_ROOT}/src" "${INSTALL_ROOT}/tests" "${INSTALL_ROOT}/scripts" "${INSTALL_ROOT}/docs"
     cp -r "${REPO_DIR}/src" "${REPO_DIR}/tests" "${REPO_DIR}/scripts" "${REPO_DIR}/pyproject.toml" "${REPO_DIR}/README.md" "${INSTALL_ROOT}/"
+    if [ -d "${REPO_DIR}/docs" ]; then
+        cp -r "${REPO_DIR}/docs" "${INSTALL_ROOT}/"
+    fi
 fi
 
 echo "[2/5] Installing tspi_cam Python package and /usr/local/bin/tspi-cam..."
@@ -60,9 +63,16 @@ echo "[4/5] Installing non-root systemd daemon service (disabled by default for 
 install -m 644 "${INSTALL_ROOT}/scripts/tspi-cam-daemon.service" /etc/systemd/system/tspi-cam-daemon.service
 systemctl daemon-reload >/dev/null 2>&1 || true
 
-echo "[5/5] Registering MCP server for on-board agents (agy / codex) if installed..."
+echo "[5/5] Registering MCP server and concise instructions for on-board agents (agy / codex) if installed..."
 if command -v agy >/dev/null 2>&1 && id lckfb >/dev/null 2>&1; then
     su - lckfb -c 'agy mcp add tspi_cam tspi-cam mcp' >/dev/null 2>&1 || true
+    if [ -f "${INSTALL_ROOT}/docs/mcp_instructions.md" ]; then
+        su - lckfb -c 'mkdir -p "$HOME/.gemini/antigravity-cli/mcp/tspi_cam"' >/dev/null 2>&1 || true
+        AGY_MCP_DIR="/home/lckfb/.gemini/antigravity-cli/mcp/tspi_cam"
+        if [ -d "${AGY_MCP_DIR}" ]; then
+            install -m 644 -o lckfb -g lckfb "${INSTALL_ROOT}/docs/mcp_instructions.md" "${AGY_MCP_DIR}/instructions.md"
+        fi
+    fi
 fi
 
 echo "Done! Verify with: tspi-cam status --json"

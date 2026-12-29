@@ -80,6 +80,50 @@ def _open_lock_file_sticky_safe(path: Path) -> int:
     raise OSError(errno.EAGAIN, f"Unable to open or create lock file {path}: {last_exc}")
 
 
+def _describe_lock_holder(pid_str: str) -> str:
+    """Resolve lock holder PID to a human/agent-actionable process description."""
+    raw = pid_str.strip()
+    if not raw:
+        return ""
+    if not (raw.isascii() and raw.isdigit()):
+        return f"pid {raw}"
+    proc_dir = Path("/proc") / raw
+    name = ""
+    try:
+        cmdline = (proc_dir / "cmdline").read_bytes().split(b"\x00")
+        args = [a.decode("utf-8", errors="ignore") for a in cmdline if a]
+        if args:
+            prog = Path(args[0]).name
+            if prog.startswith("python") and len(args) >= 2:
+                idx = 1
+                while idx < len(args) and args[idx].startswith("-"):
+                    flag = args[idx]
+                    if flag == "-m" and idx + 1 < len(args):
+                        name = args[idx + 1]
+                        break
+                    if flag in ("-c", "--"):
+                        name = prog
+                        break
+                    if flag in ("-W", "-X") and idx + 1 < len(args):
+                        idx += 2
+                        continue
+                    idx += 1
+                if not name:
+                    name = Path(args[idx]).name if idx < len(args) else prog
+            else:
+                name = prog
+    except OSError:
+        pass
+    if not name:
+        try:
+            name = (proc_dir / "comm").read_text(encoding="utf-8", errors="ignore").strip()
+        except OSError:
+            pass
+    if name:
+        return f"pid {raw} ({name})"
+    return f"pid {raw}"
+
+
 class CameraLock:
     """Context manager acquiring an advisory flock with timeout."""
 
@@ -121,9 +165,12 @@ class CameraLock:
                     except OSError:
                         pass
                     os.close(fd)
+                    holder_desc = _describe_lock_holder(holder)
+                    hint = ""
+                    if holder_desc:
+                        hint = f" (held by {holder_desc}; close live preview or retry)"
                     raise DeviceBusyError(
-                        f"Camera lock {self.path} busy after {self.timeout_sec:.1f}s"
-                        + (f" (held by pid {holder})" if holder else "")
+                        f"Camera lock {self.path} busy after {self.timeout_sec:.1f}s{hint}"
                     ) from exc
                 time.sleep(0.05)
 

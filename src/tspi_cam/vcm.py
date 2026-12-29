@@ -12,16 +12,19 @@ Empirical hardware notes (verified on TaishanPi 3M RK3576 IMX415 module @ i2c-5 
 
 from __future__ import annotations
 
+import errno
 try:
     import fcntl
 except ImportError:  # pragma: no cover - non-POSIX host (unit test import only)
     fcntl = None  # type: ignore[assignment]
 import os
+import stat
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Protocol
 
-from .config import FOCUS_PRESETS, VCM_MAX_POS, VCM_MIN_POS, resolve_focus_position
+from .config import DEFAULT_RUNTIME_DIR, FOCUS_PRESETS, VCM_MAX_POS, VCM_MIN_POS, resolve_focus_position
 from .exceptions import VCMError
 
 I2C_SLAVE = 0x0703
@@ -113,6 +116,140 @@ class VCMState:
     slew_code: int
 
 
+def _vcm_marker_path(bus: int, addr: int) -> Path:
+    """Resolve cross-user runtime state file recording last confirmed DW9714 PD=1 write."""
+    fname = f"vcm_i2c{int(bus)}_{int(addr):02x}.state"
+    preferred = DEFAULT_RUNTIME_DIR / fname
+    if preferred.exists() and os.access(preferred, os.R_OK | os.W_OK):
+        return preferred
+    if DEFAULT_RUNTIME_DIR.is_dir() and os.access(DEFAULT_RUNTIME_DIR, os.W_OK | os.X_OK):
+        return preferred
+    return Path("/tmp") / f"tspi-{fname}"
+
+
+def write_vcm_power_marker(bus: int, addr: int, powered_down: bool) -> None:
+    """Best-effort sticky-safe write recording whether DW9714 coil was last put in PD=1.
+
+    DW9714 hardware clears bit 7 (PD) to 0 when read back after `[0x80, 0x00]`, so
+    status callers combine live I2C readback with this marker to report truthful
+    zero-current idle state without misleading agents.
+
+    Uses fixed 3-byte payloads (`b"pd\\n"` / `b"on\\n"`) overwritten in-place at offset 0
+    without pre-truncating to 0 bytes, preventing transient 0-byte read races.
+    """
+    if os.name != "posix":
+        return
+    path = _vcm_marker_path(bus, addr)
+    payload = b"pd\n" if powered_down else b"on\n"
+    no_follow = getattr(os, "O_NOFOLLOW", 0)
+    nonblock = getattr(os, "O_NONBLOCK", 0)
+    fd = -1
+    try:
+        for _ in range(8):
+            try:
+                fd = os.open(str(path), os.O_RDWR | no_follow | nonblock)
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    return
+                break
+            except FileNotFoundError:
+                try:
+                    fd = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_RDWR | no_follow, 0o666)
+                    try:
+                        os.fchmod(fd, 0o666)
+                    except OSError:
+                        pass
+                    break
+                except FileExistsError:
+                    continue
+                except OSError:
+                    return
+            except OSError:
+                return
+        if fd < 0:
+            return
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.write(fd, payload)
+        if os.fstat(fd).st_size > len(payload):
+            os.ftruncate(fd, len(payload))
+    except OSError:
+        pass
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _read_regular_marker_file(path: Path) -> tuple[int, bool] | None:
+    """Safely read a regular VCM marker file (no symlink/FIFO following) -> (mtime_ns, is_pd)."""
+    no_follow = getattr(os, "O_NOFOLLOW", 0)
+    nonblock = getattr(os, "O_NONBLOCK", 0)
+    fd = -1
+    try:
+        fd = os.open(str(path), os.O_RDONLY | no_follow | nonblock)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        raw = os.read(fd, 16).decode("ascii", errors="ignore").strip().lower()
+        if raw == "pd":
+            return st.st_mtime_ns, True
+        if raw == "on":
+            return st.st_mtime_ns, False
+        return None
+    except OSError:
+        return None
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def read_vcm_power_marker(bus: int, addr: int) -> bool | None:
+    """Return newest valid hardware power marker (True=PD=1, False=energized, None=unknown).
+
+    Checks both `/run/tspi-cam` and `/tmp` safely (O_NOFOLLOW, O_NONBLOCK, S_ISREG) and
+    selects the newest valid regular file by `st_mtime_ns` to prevent split-brain staleness.
+    """
+    if os.name != "posix":
+        return None
+    newest: tuple[int, bool] | None = None
+    for candidate in (
+        DEFAULT_RUNTIME_DIR / f"vcm_i2c{int(bus)}_{int(addr):02x}.state",
+        Path("/tmp") / f"tspi-vcm_i2c{int(bus)}_{int(addr):02x}.state",
+    ):
+        entry = _read_regular_marker_file(candidate)
+        if entry is not None and (newest is None or entry[0] > newest[0]):
+            newest = entry
+    return newest[1] if newest is not None else None
+
+
+def infer_vcm_powered_down(
+    state: VCMState,
+    *,
+    marker: bool | None,
+    sensor_suspended: bool,
+) -> bool:
+    """Infer truthful DW9714 coil power-down state from live I2C readback + software marker.
+
+    Live hardware readback always takes precedence: any non-zero DAC position, active
+    moving flag, or non-zero slew code (when raw PD bit is 0) proves the coil is awake
+    (`False`), since DW9714 in PD=1 always reads back `0x0000`.
+    """
+    if state.position > 0 or state.moving:
+        return False
+    if state.power_down:
+        return True
+    if state.slew_code != 0:
+        return False
+    if marker is not None:
+        return bool(marker)
+    return bool(sensor_suspended)
+
+
 class DW9714VCM:
     """High-reliability DW9714-compatible voice coil motor controller.
 
@@ -173,6 +310,8 @@ class DW9714VCM:
         if self._awake:
             return
         transport.write(bytes([0x00, 0x00]))
+        if isinstance(transport, LinuxI2CTransport):
+            write_vcm_power_marker(self.bus, self.addr, False)
         if self.wake_delay_ms > 0:
             time.sleep(self.wake_delay_ms / 1000.0)
         self._awake = True
@@ -212,6 +351,8 @@ class DW9714VCM:
         jump = abs(pos - self._last_pos)
         payload = encode_dw9714_command(pos, power_down=False, slew_code=self.slew_code)
         transport.write(payload)
+        if isinstance(transport, LinuxI2CTransport):
+            write_vcm_power_marker(self.bus, self.addr, False)
         self._last_pos = pos
         self._powered_down = False
         self._power_down_confirmed = False
@@ -255,6 +396,8 @@ class DW9714VCM:
         transport = self._require_transport()
         try:
             transport.write(encode_dw9714_command(0, power_down=True, slew_code=0))
+            if isinstance(transport, LinuxI2CTransport):
+                write_vcm_power_marker(self.bus, self.addr, True)
             self._powered_down = True
             self._power_down_confirmed = True
             self._awake = False

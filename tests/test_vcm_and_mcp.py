@@ -11,9 +11,24 @@ from tspi_cam.cli import _build_config_from_args, build_parser
 from tspi_cam.config import CameraConfig, FocusConfig
 from tspi_cam.daemon import _config_from_params
 from tspi_cam.exceptions import V4L2Error
-from tspi_cam.mcp_server import handle_jsonrpc_message
+from tspi_cam.mcp_server import (
+    DEFAULT_MAX_INLINE_BYTES,
+    MCPWarmSession,
+    _build_direct_config,
+    _compact_capture,
+    _compact_json,
+    _resolve_mcp_idle_timeout,
+    _resolve_mcp_lock_timeout,
+    handle_jsonrpc_message,
+)
 from tspi_cam.v4l2_native import RawFrame, V4L2Buffer, V4L2MplaneStream, V4L2Plane
-from tspi_cam.vcm import DW9714VCM, decode_dw9714_readback, encode_dw9714_command
+from tspi_cam.vcm import (
+    DW9714VCM,
+    VCMState,
+    decode_dw9714_readback,
+    encode_dw9714_command,
+    infer_vcm_powered_down,
+)
 
 
 class FakeI2CTransport:
@@ -527,6 +542,13 @@ class TestDaemonConfigAndCLI(unittest.TestCase):
         self.assertEqual(cfg2.focus.mode, "auto")
         self.assertIsNone(cfg2.focus.position)
 
+        # Explicit JSON null rotation falls back cleanly; bool rotation is rejected
+        with mock.patch("tspi_cam.daemon.get_default_rotation", return_value=90):
+            self.assertEqual(_config_from_params({"rotation": None}, None).rotation, 90)
+        self.assertEqual(_config_from_params({"rotation": None}, base).rotation, 0)
+        with self.assertRaises(ValueError):
+            _config_from_params({"rotation": False}, base)
+
     def test_cli_burst_resolves_focus_preset(self) -> None:
         parser = build_parser()
         args = parser.parse_args(["burst", "--dir", "/tmp/b", "--focus-pos", "macro", "--res", "720p"])
@@ -541,6 +563,186 @@ class TestDaemonConfigAndCLI(unittest.TestCase):
         a2 = parser.parse_args(["daemon", "--idle-timeout", "10", "--socket", "/run/tspi-cam/b.sock"])
         self.assertEqual(a2.socket, "/run/tspi-cam/b.sock")
 
+        # Persistent default rotation applies when --rotation is omitted, overridden by explicit --rotation
+        with mock.patch("tspi_cam.cli.get_default_rotation", return_value=90):
+            a_def = parser.parse_args(["capture", "--res", "720p"])
+            self.assertEqual(_build_config_from_args(a_def).rotation, 90)
+            a_ovr = parser.parse_args(["capture", "--res", "720p", "--rotation", "0"])
+            self.assertEqual(_build_config_from_args(a_ovr).rotation, 0)
+
+        a_cfg = parser.parse_args(["config", "--rotation", "270", "--json"])
+        self.assertEqual(a_cfg.rotation, 270)
+        a_mcp = parser.parse_args(["mcp", "--idle-timeout", "20"])
+        self.assertEqual(a_mcp.idle_timeout, 20.0)
+
+    def test_infer_vcm_powered_down_truthfulness(self) -> None:
+        # Non-zero position or moving flag ALWAYS overrides stale marker -> energized (False)
+        self.assertFalse(
+            infer_vcm_powered_down(
+                VCMState(position=400, power_down=False, moving=False, slew_code=4),
+                marker=True,
+                sensor_suspended=True,
+            )
+        )
+        self.assertFalse(
+            infer_vcm_powered_down(
+                VCMState(position=0, power_down=False, moving=True, slew_code=4),
+                marker=True,
+                sensor_suspended=True,
+            )
+        )
+        # Non-zero slew_code with raw_pd=False also proves awake (DW9714 PD=1 always reads 0x0000)
+        self.assertFalse(
+            infer_vcm_powered_down(
+                VCMState(position=0, power_down=False, moving=False, slew_code=4),
+                marker=True,
+                sensor_suspended=True,
+            )
+        )
+        # DW9714 clears raw bit7 to 0x0000 after PD=1 -> marker=True resolves truthfully to True
+        self.assertTrue(
+            infer_vcm_powered_down(
+                VCMState(position=0, power_down=False, moving=False, slew_code=0),
+                marker=True,
+                sensor_suspended=True,
+            )
+        )
+        # Explicitly awake at pos 0 -> marker=False resolves to False
+        self.assertFalse(
+            infer_vcm_powered_down(
+                VCMState(position=0, power_down=False, moving=False, slew_code=0),
+                marker=False,
+                sensor_suspended=False,
+            )
+        )
+        # Cold boot without marker: suspended + slew 0 -> idle powered down; active -> False
+        self.assertTrue(
+            infer_vcm_powered_down(
+                VCMState(position=0, power_down=False, moving=False, slew_code=0),
+                marker=None,
+                sensor_suspended=True,
+            )
+        )
+        self.assertFalse(
+            infer_vcm_powered_down(
+                VCMState(position=0, power_down=False, moving=False, slew_code=0),
+                marker=None,
+                sensor_suspended=False,
+            )
+        )
+
+    def test_fast_same_fd_warm_reconfigure_and_fallback(self) -> None:
+        from tspi_cam.camera import IMX415Camera
+        from tspi_cam.config import compute_zoom_crop
+
+        class _FakeTopo:
+            video_device = "/dev/video42"
+
+        class _FakeStream:
+            def __init__(self, fail_crop: bool = False) -> None:
+                self.is_open = True
+                self.is_streaming = True
+                self.fail_crop = fail_crop
+                self.calls: list[str] = []
+
+            def stop(self) -> None:
+                self.calls.append("stop")
+                self.is_streaming = False
+
+            def set_crop(self, crop):
+                self.calls.append("set_crop")
+                if self.fail_crop:
+                    raise V4L2Error("simulated crop error")
+                return crop
+
+            def configure(self, w: int, h: int) -> tuple[int, int]:
+                self.calls.append("configure")
+                return w, h
+
+            def start(self) -> None:
+                self.calls.append("start")
+                self.is_streaming = True
+
+            def close(self) -> None:
+                self.calls.append("close")
+                self.is_open = False
+                self.is_streaming = False
+
+        cam = IMX415Camera()
+        cam.topology = _FakeTopo()  # type: ignore[assignment]
+        s_ok = _FakeStream(fail_crop=False)
+        cam._stream = s_ok  # type: ignore[assignment]
+        cam._ae_warmed = True
+        cam._start_stream(1920, 1080, compute_zoom_crop(2.0))
+        self.assertEqual(s_ok.calls, ["stop", "set_crop", "configure", "start"])
+        self.assertTrue(cam._fast_rewarm)
+        self.assertIs(cam._stream, s_ok)
+
+        # Fallback to fresh stream if same-fd crop fails
+        s_bad = _FakeStream(fail_crop=True)
+        s_fresh = _FakeStream(fail_crop=False)
+        s_fresh.open = lambda: s_fresh.calls.append("open")  # type: ignore[attr-defined]
+        cam._stream = s_bad  # type: ignore[assignment]
+        cam._ae_warmed = True
+        with mock.patch("tspi_cam.camera.V4L2MplaneStream", return_value=s_fresh):
+            cam._start_stream(1920, 1080, compute_zoom_crop(2.0))
+        self.assertIn("close", s_bad.calls)
+        self.assertIs(cam._stream, s_fresh)
+        self.assertFalse(cam._fast_rewarm)
+
+        # Switching exposure auto False -> True must disable _fast_rewarm
+        from tspi_cam.config import ExposureConfig
+
+        cam._fast_rewarm = True
+        cam._applied_subdev_key = cam._subdev_key(ExposureConfig(auto=False, exposure=500), 30.0)
+        with mock.patch.object(cam, "_apply_subdev_settings"):
+            cam._ensure_subdev_settings(ExposureConfig(auto=True), 30.0)
+        self.assertFalse(cam._fast_rewarm)
+
+    def test_hardware_status_and_force_power_off_vcm_truthfulness(self) -> None:
+        from tspi_cam.camera import IMX415Camera
+
+        class _FakeTopo:
+            sensor_i2c_id = "5-0037"
+            subdev_device = "/dev/v4l-subdev7"
+            i2c_bus = 5
+            vcm_addr = 0x0C
+            vcm_accessible = False
+            runtime_status = "suspended"
+
+            def as_dict(self):
+                return {"runtime_status": self.runtime_status, "vcm_addr": self.vcm_addr}
+
+        # VCM present but inaccessible -> low_power_idle MUST be False (cannot confirm coil off)
+        with (
+            mock.patch("tspi_cam.camera.discover_camera", return_value=_FakeTopo()),
+            mock.patch("tspi_cam.camera.get_subdev_ctrl", side_effect=OSError("no hw")),
+        ):
+            st = IMX415Camera.hardware_status()
+        self.assertIsNone(st["vcm_state"])
+        self.assertFalse(st["low_power_idle"])
+
+        # force_power_off when live readback still shows energized pos=200 -> consistent False
+        topo_ok = _FakeTopo()
+        topo_ok.vcm_accessible = True
+
+        class _StuckVCM:
+            def __init__(self, **_kw): pass
+            def __enter__(self): return self
+            def __exit__(self, *_a): pass
+            def power_down(self): return True
+            def read_state(self): return VCMState(position=200, power_down=False, moving=False, slew_code=4)
+
+        with (
+            mock.patch("tspi_cam.camera.discover_camera", return_value=topo_ok),
+            mock.patch("tspi_cam.camera.DW9714VCM", _StuckVCM),
+            mock.patch("tspi_cam.camera.read_sensor_runtime_status", return_value="suspended"),
+        ):
+            off = IMX415Camera.force_power_off()
+        self.assertFalse(off["vcm_powered_down"])
+        self.assertFalse(off["vcm_state"]["power_down"])
+        self.assertFalse(off["low_power_idle"])
+
 
 class TestMCPProtocol(unittest.TestCase):
     def test_initialize_ping_tools_list_and_invalid_json_guards(self) -> None:
@@ -549,6 +751,9 @@ class TestMCPProtocol(unittest.TestCase):
         self.assertEqual(init_resp["id"], 1)
         self.assertIn("protocolVersion", init_resp["result"])
         self.assertEqual(init_resp["result"]["serverInfo"]["name"], "tspi-imx415-cam")
+        self.assertIn("instructions", init_resp["result"])
+        self.assertIn("rotation", init_resp["result"]["instructions"])
+        self.assertEqual(DEFAULT_MAX_INLINE_BYTES, 131_072)
 
         notif = handle_jsonrpc_message({"jsonrpc": "2.0", "method": "notifications/initialized"})
         self.assertIsNone(notif)
@@ -586,6 +791,219 @@ class TestMCPProtocol(unittest.TestCase):
         err = handle_jsonrpc_message({"jsonrpc": "2.0", "id": 4, "method": "unknown/method"})
         assert err is not None
         self.assertEqual(err["error"]["code"], -32601)
+
+        # Slim tools/list schema stays compact (< 5000B wire) to minimize per-turn context pollution
+        wire_tools = _compact_json(tools)
+        self.assertLess(len(wire_tools), 5000)
+
+        # _compact_capture strips sweep_curve & full-frame crop_rect by default, keeps when requested
+        sample_res = {
+            "path": "/tmp/a.jpg",
+            "width": 1920,
+            "height": 1080,
+            "zoom": 1.0,
+            "crop_rect": {"left": 0, "top": 0, "width": 3840, "height": 2160},
+            "focus": {"mode": "auto", "position": 0, "sharpness": 500.0, "sweep_curve": [{"pos": 0}]},
+            "ae_warmup_frames": 10,
+            "frame_sequence": 42,
+            "frame_timestamp_sec": 123.4,
+            "timestamp": 1700000000.0,
+            "sensor_power_after": "suspended",
+            "vcm_powered_down": True,
+        }
+        slim = _compact_capture(sample_res, include_curve=False)
+        self.assertNotIn("crop_rect", slim)
+        self.assertNotIn("sweep_curve", slim["focus"])
+        self.assertNotIn("ae_warmup_frames", slim)
+        with_curve = _compact_capture(sample_res, include_curve=True)
+        self.assertIn("sweep_curve", with_curve["focus"])
+
+    def test_mcp_warm_session_lifecycle_idle_timeout_and_cleanup(self) -> None:
+        import time
+        from tspi_cam.config import CaptureResult, FocusResult
+
+        created: list[object] = []
+
+        class _FakeCam:
+            def __init__(self, cfg: CameraConfig) -> None:
+                self.config = cfg
+                self.is_open = False
+                self.vcm_powered_down = False
+                self.topology = None
+                self.open_count = 0
+                self.close_count = 0
+                self.last_focus_pos: int | None = None
+                created.append(self)
+
+            def open(self) -> "_FakeCam":
+                self.is_open = True
+                self.open_count += 1
+                self.vcm_powered_down = False
+                return self
+
+            def close(self) -> None:
+                if self.is_open:
+                    self.close_count += 1
+                self.is_open = False
+                self.vcm_powered_down = True
+
+            def set_focus(self, pos: int) -> FocusResult:
+                self.last_focus_pos = pos
+                return FocusResult("manual", pos, 600.0, 90.0, 1, 25.0)
+
+            def snap(self, *, output_path, focus_pos, include_base64, max_inline_bytes, inline_max_width, close_after):
+                if close_after:
+                    self.close()
+                return CaptureResult(
+                    path=output_path,
+                    width=self.config.width,
+                    height=self.config.height,
+                    image_format="jpeg",
+                    size_bytes=50000,
+                    zoom=self.config.zoom,
+                    crop_rect=self.config.crop_rect().as_dict(),
+                    focus={"mode": "keep", "position": self.last_focus_pos or 0},
+                    luma_mean=90.0,
+                    sharpness=600.0,
+                    ae_warmup_frames=1,
+                    capture_ms=120.0,
+                    sensor_power_after="suspended" if close_after else "active",
+                    vcm_powered_down=close_after,
+                    timestamp=1.0,
+                )
+
+        sess = MCPWarmSession(idle_timeout_sec=1.0)
+        sess.idle_timeout_sec = 0.12  # fast deterministic watchdog for unit test
+        cfg = CameraConfig(width=1280, height=720).validated()
+        with (
+            mock.patch("tspi_cam.mcp_server.IMX415Camera", _FakeCam),
+            mock.patch("tspi_cam.mcp_server.read_sensor_runtime_status", return_value="suspended"),
+        ):
+            # 1) focus(keep_warm=True) -> capture(keep_warm=False) reuses ONE open camera then closes
+            f_res = sess.focus(cfg, focus_pos=860, keep_warm=True)
+            self.assertTrue(f_res["warm_session"])
+            self.assertFalse(f_res["vcm_powered_down"])
+            self.assertTrue(sess.is_open)
+
+            c_res = sess.capture(
+                cfg,
+                output_path="/tmp/t.jpg",
+                focus_pos=None,
+                return_image=False,
+                max_inline_bytes=131072,
+                inline_max_width=1280,
+                keep_warm=False,
+            )
+            self.assertEqual(len(created), 1)
+            self.assertEqual(c_res["focus"]["position"], 860)
+            self.assertEqual(c_res["sensor_power_after"], "suspended")
+            self.assertFalse(sess.is_open)
+
+            # 2) capture(keep_warm=True) auto-sleeps after idle_timeout_sec
+            c2 = sess.capture(
+                cfg,
+                output_path="/tmp/t2.jpg",
+                focus_pos=None,
+                return_image=False,
+                max_inline_bytes=131072,
+                inline_max_width=1280,
+                keep_warm=True,
+            )
+            self.assertEqual(c2["sensor_power_after"], "active")
+            self.assertTrue(sess.is_open)
+            time.sleep(0.25)
+            self.assertFalse(sess.is_open)
+
+            # 3) Early-firing timer callback must re-arm and still close after timeout elapses
+            sess.capture(
+                cfg,
+                output_path="/tmp/t3.jpg",
+                focus_pos=None,
+                return_image=False,
+                max_inline_bytes=131072,
+                inline_max_width=1280,
+                keep_warm=True,
+            )
+            self.assertTrue(sess.is_open)
+            # Trigger active timer callback immediately while remaining > 0.05 -> must re-arm
+            sess._on_idle_timeout(sess._timer_gen)
+            self.assertTrue(sess.is_open)
+            time.sleep(0.25)
+            self.assertFalse(sess.is_open)
+
+            # 4) After close(), attempting to acquire camera MUST fail (never leak watchdog-less camera)
+            sess.close()
+            with self.assertRaises(RuntimeError):
+                sess.capture(
+                    cfg,
+                    output_path="/tmp/t4.jpg",
+                    focus_pos=None,
+                    return_image=False,
+                    max_inline_bytes=131072,
+                    inline_max_width=1280,
+                    keep_warm=True,
+                )
+
+    def test_mcp_null_arguments_nonfinite_timeouts_and_daemon_power_off_safety(self) -> None:
+        import os
+
+        # Explicit JSON null values must fall back to defaults instead of crashing or inverting booleans
+        with mock.patch("tspi_cam.mcp_server.get_default_rotation", return_value=90):
+            cfg, fpos = _build_direct_config(
+                {
+                    "resolution": None,
+                    "fps": None,
+                    "zoom": None,
+                    "zoom_center_x": None,
+                    "zoom_center_y": None,
+                    "rotation": None,
+                    "focus_mode": None,
+                    "focus_pos": None,
+                    "image_format": None,
+                    "jpeg_quality": None,
+                    "hflip": None,
+                    "vflip": None,
+                    "auto_exposure": None,
+                }
+            )
+        self.assertEqual((cfg.width, cfg.height), (1920, 1080))
+        self.assertEqual(cfg.fps, 30.0)
+        self.assertEqual(cfg.rotation, 90)
+        self.assertIsNone(fpos)
+
+        # Boolean rotation rejected
+        err_rot = handle_jsonrpc_message(
+            {"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "camera_capture", "arguments": {"rotation": False}}}
+        )
+        assert err_rot is not None
+        self.assertTrue(err_rot["result"]["isError"])
+
+        # Non-finite timeouts rejected / ignored
+        with self.assertRaises(ValueError):
+            _resolve_mcp_idle_timeout(float("nan"))
+        with self.assertRaises(ValueError):
+            _resolve_mcp_idle_timeout(float("inf"))
+        with mock.patch.dict(os.environ, {"TSPI_CAM_MCP_IDLE_TIMEOUT": "nan", "TSPI_CAM_MCP_LOCK_TIMEOUT": "inf"}):
+            self.assertEqual(_resolve_mcp_idle_timeout(), 15.0)
+            self.assertEqual(_resolve_mcp_lock_timeout(), 5.0)
+
+        # When daemon is running and in-process session is closed, camera_power_off MUST NOT run unlocked force_power_off
+        sess = MCPWarmSession()
+        fake_client = mock.MagicMock()
+        fake_client.is_available.return_value = True
+        fake_client.call.return_value = {"low_power_idle": True, "vcm_powered_down": True}
+        with (
+            mock.patch("tspi_cam.mcp_server.DaemonClient", return_value=fake_client),
+            mock.patch("tspi_cam.mcp_server.IMX415Camera.force_power_off") as mock_force,
+        ):
+            resp = handle_jsonrpc_message(
+                {"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "camera_power_off", "arguments": {}}},
+                session=sess,
+            )
+        assert resp is not None
+        mock_force.assert_not_called()
+        fake_client.call.assert_called_once_with("close")
+        sess.close()
 
 
 if __name__ == "__main__":

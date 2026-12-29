@@ -18,12 +18,13 @@
    - **自动对焦（CDAF）与手动对焦**：在连续流上直接驱动 `i2c-5 0x0c` 音圈马达做粗搜 + 精搜两段式爬山自动对焦（支持自定义对焦 ROI），也支持手动 DAC 位置（`0..1023`）或距离预设（`infinity` / `far` / `mid` / `near` / `macro`）。
    - **帧率 / 曝光 / 增益 / 镜像 / 旋转**：支持 `1–30 fps`、`--exposure`、`--gain`、`--hflip`、`--vflip`、`--rotation 0|90|180|270`。
    - **高效图像编码与 MPP 硬件录像**：进程内 PyGObject GStreamer 图像编码（默认 `videoconvert ! jpegenc`，720p ~33ms / 1080p ~68ms / 4K ~128ms，旋转缩略图先缩放后旋转 ~40ms，零临时文件与子进程开销，并规避 RK3576 Debian 12 上 `mppjpegenc` 熵流损坏导致的灰屏问题；自动屏蔽 `librga` stdout 横幅）及安全原子化 Rockchip MPP 硬件 H.264 / H.265 MP4 录像（`mpph264enc` / `mpph265enc`），零第三方 Python 依赖。
-3. **双运行模式**
-   - **按需单次模式（默认）**：每次调用自动“唤醒 → AE 收敛 → 自动对焦 → 拍照 → 立即休眠断电”。
-   - **热待机守护模式（`tspi-cam daemon --idle-timeout 15`）**：多轮连续视觉调用时保持管线热启动（后续拍照 < 150 ms），空闲超过阈值（或手动 `tspi-cam off`）自动彻底休眠。
-4. **原生 AI Agent 接口（CLI JSON + Python SDK + MCP Server）**
-   - `tspi-cam ... --json`：所有命令均支持稳定 JSON 输出。
-   - `tspi-cam mcp`：内置零依赖 **MCP（Model Context Protocol）stdio 服务**，板端 `agy` 与 `codex` 可直接把摄像头作为工具调用并直接接收视觉图像。
+3. **灵活的间歇 / 连续调用策略**
+   - **按需单次模式（默认）**：每次调用自动“唤醒 → AE 收敛 → 自动对焦 → 拍照 → 立即休眠断电”，零常驻后台。
+   - **MCP 进程内自动休眠热会话（`tspi-cam mcp` 内置，默认 15s 空闲休眠）**：无需常驻守护进程，Agent 在多步视觉调用（如全景 → 2x 放大 → 微距对焦）中传 `keep_warm=true` 即可保持热态与焦距、同 fd 快速热变焦（~390ms），任务结束传 `keep_warm=false`、超时或退出即刻断电。
+   - **跨进程热待机守护模式（可选 `tspi-cam daemon --idle-timeout 15`）**：多进程共享热态管线（同参数后续拍照 `< 150 ms`），空闲超时或 `tspi-cam off` 彻底休眠。
+4. **原生 AI Agent 接口（CLI JSON + Python SDK + 精简低污染 MCP Server）**
+   - `tspi-cam ... --json`：所有命令均支持稳定 JSON 输出；支持 `tspi-cam config --rotation 0|90|180|270` 持久化默认旋转角（单次传 `--rotation` 随时覆盖）。
+   - `tspi-cam mcp`：内置零依赖 **MCP stdio 服务**，提供精简 Schema、`<=128 KiB` 内联预览防爆上下文、`initialize.instructions` 与 `agy` 专用 `instructions.md` 速查指引，板端 `agy` 与 `codex` 可高效调用并直接感知视觉图像。
 
 ---
 
