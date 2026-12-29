@@ -260,9 +260,11 @@ class TestConsoleHTTPServer(unittest.TestCase):
         self.assertEqual(st_head, 200)
         self.assertEqual(head_body, b"")
 
-        st_css, hdrs_css, _ = self._request("GET", "/static/style.css")
+        st_css, hdrs_css, css_body = self._request("GET", "/static/style.css")
         self.assertEqual(st_css, 200)
         self.assertIn("text/css", hdrs_css["content-type"])
+        self.assertIn(b"[hidden]", css_body)
+        self.assertIn(b"display: none !important", css_body)
 
         st_js, hdrs_js, _ = self._request("GET", "/static/app.js")
         self.assertEqual(st_js, 200)
