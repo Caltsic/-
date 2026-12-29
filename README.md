@@ -116,6 +116,12 @@ with IMX415Camera(CameraConfig(width=1920, height=1080)) as cam:
 
 ---
 
+## 可选扩展模块（完全解耦，可剥离）
+
+- **轻量级可视化控制台**：[`console/`](./console/README.md)（独立子包 `tspi-imx415-cam-console` / `tspi-cam-console`，默认不随核心驱动安装，需时可通过 `sudo bash scripts/install_on_board.sh --with-console` 或 `sudo bash console/scripts/install_console.sh` 选装，支持按需拍照、实时取景、点选变焦/对焦 ROI、CDAF 曲线可视化、MP4 回放与一键断电）。
+
+---
+
 ## 开发与协作规范
 
 - 开发进度、硬件探索发现与已知待优化问题归档：[docs/DEVELOPMENT_STATUS.md](./docs/DEVELOPMENT_STATUS.md)
