@@ -44,7 +44,7 @@ from .v4l2_native import (
     get_subdev_ctrl,
     set_subdev_ctrl,
 )
-from .vcm import DW9714VCM
+from .vcm import DW9714VCM, infer_vcm_powered_down, read_vcm_power_marker
 
 
 class IMX415Camera:
@@ -70,6 +70,7 @@ class IMX415Camera:
         self._active_size: tuple[int, int] | None = None
         self._applied_subdev_key: tuple[Any, ...] | None = None
         self._ae_warmed: bool = False
+        self._fast_rewarm: bool = False
         self._last_focus: FocusResult | None = None
         self._last_vcm_powered_down: bool = False
 
@@ -133,6 +134,7 @@ class IMX415Camera:
                     self._requested_crop = None
                     self._applied_subdev_key = None
                     self._ae_warmed = False
+                    self._fast_rewarm = False
                     self._last_focus = None
         finally:
             try:
@@ -160,12 +162,37 @@ class IMX415Camera:
 
     def _start_stream(self, width: int, height: int, crop: CropRect) -> None:
         assert self.topology is not None
-        if self._stream is not None:
+        # Fast warm reconfigure path: keep `/dev/video42` open across STREAMOFF -> S_SELECTION
+        # -> S_FMT -> STREAMON so IMX415 stays active and rkaiq 3A retains converged AE/AWB
+        # (verified on RK3576: ~350-370ms vs ~790ms full close/reopen).
+        if self._stream is not None and self._stream.is_open and self._ae_warmed:
+            stream = self._stream
+            try:
+                stream.stop()
+                applied_crop = stream.set_crop(crop)
+                actual_w, actual_h = stream.configure(width, height)
+                stream.start()
+                self._requested_crop = crop
+                self._active_crop = applied_crop
+                self._active_size = (actual_w, actual_h)
+                self._ae_warmed = False
+                self._fast_rewarm = True
+                return
+            except (V4L2Error, OSError):
+                # Fall back cleanly to full close + reopen
+                self._stream.close()
+                self._stream = None
+                self._active_size = None
+                self._active_crop = None
+                self._requested_crop = None
+                self._fast_rewarm = False
+        elif self._stream is not None:
             self._stream.close()
             self._stream = None
             self._active_size = None
             self._active_crop = None
             self._requested_crop = None
+            self._fast_rewarm = False
 
         stream = V4L2MplaneStream(self.topology.video_device, buffer_count=4)
         try:
@@ -182,6 +209,7 @@ class IMX415Camera:
         self._active_crop = applied_crop
         self._active_size = (actual_w, actual_h)
         self._ae_warmed = False
+        self._fast_rewarm = False
 
     def _ensure_stream_config(self, width: int, height: int, crop: CropRect) -> None:
         """Reconfigure ISP crop/resolution cleanly only if requested config actually changed."""
@@ -235,6 +263,18 @@ class IMX415Camera:
             self._stream.flush_stale()
             frame = self._stream.read_frame()
             return 1, frame
+
+        if self._fast_rewarm:
+            self._fast_rewarm = False
+            self._stream.drain(2, zero_copy=True)
+            frame = self._stream.read_frame()
+            frames_read = 3
+            if not exp.auto or self.config.fps < 29.5:
+                self._apply_subdev_settings(exp, self.config.fps)
+                frame = self._stream.drain(2) or frame
+                frames_read += 2
+            self._ae_warmed = True
+            return frames_read, frame
 
         min_f = max(2, int(exp.min_warmup_frames))
         max_f = max(min_f, int(exp.max_warmup_frames))
@@ -522,6 +562,17 @@ class IMX415Camera:
                     focus_result = self.autofocus(self.config.focus)
                     self._stream.flush_stale()
                     frame = self._stream.read_frame()
+                elif eff_focus_mode == "keep" and self._last_focus is not None:
+                    # Return lightweight summary rather than repeating historical sweep_curve
+                    focus_result = FocusResult(
+                        mode="keep",
+                        position=self._last_focus.position,
+                        sharpness=self._last_focus.sharpness,
+                        luma_mean=self._last_focus.luma_mean,
+                        steps_evaluated=0,
+                        elapsed_ms=0.0,
+                        sweep_curve=[],
+                    )
                 elif eff_focus_mode == "off":
                     self._vcm.power_down()
                     focus_result = None
@@ -823,23 +874,35 @@ class IMX415Camera:
                 vcm = DW9714VCM(bus=topo.i2c_bus, addr=topo.vcm_addr, power_down_on_close=False).open()
                 try:
                     st = vcm.read_state()
+                    marker = read_vcm_power_marker(topo.i2c_bus, topo.vcm_addr)
+                    inferred_pd = infer_vcm_powered_down(
+                        st,
+                        marker=marker,
+                        sensor_suspended=(topo.runtime_status == "suspended"),
+                    )
                     vcm_state = {
                         "position": st.position,
-                        "power_down": st.power_down,
+                        "power_down": inferred_pd,
+                        "raw_pd_bit": st.power_down,
                         "moving": st.moving,
                         "slew_code": st.slew_code,
+                        "coil_state": "powered_down" if inferred_pd else "energized",
                     }
                 finally:
                     vcm.close()
             except Exception as exc:
                 vcm_state = {"error": str(exc)}
 
+        vcm_idle_ok = (
+            vcm_state is None
+            or (isinstance(vcm_state, dict) and bool(vcm_state.get("power_down", False)))
+        )
         return {
             "topology": topo.as_dict(),
             "sensor_bounds": {"width": SENSOR_MAX_WIDTH, "height": SENSOR_MAX_HEIGHT},
             "controls": ctrls,
             "vcm_state": vcm_state,
-            "low_power_idle": topo.runtime_status == "suspended",
+            "low_power_idle": topo.runtime_status == "suspended" and vcm_idle_ok,
         }
 
     @staticmethod
@@ -852,11 +915,18 @@ class IMX415Camera:
             with DW9714VCM(bus=topo.i2c_bus, addr=topo.vcm_addr, power_down_on_close=False) as vcm:
                 vcm_pd = vcm.power_down()
                 st = vcm.read_state()
+                inferred_pd = infer_vcm_powered_down(
+                    st,
+                    marker=True if vcm_pd else False,
+                    sensor_suspended=(topo.runtime_status == "suspended"),
+                )
                 vcm_state = {
                     "position": st.position,
-                    "power_down": st.power_down,
+                    "power_down": inferred_pd,
+                    "raw_pd_bit": st.power_down,
                     "moving": st.moving,
                     "slew_code": st.slew_code,
+                    "coil_state": "powered_down" if inferred_pd else "energized",
                 }
         pm = read_sensor_runtime_status(topo.sensor_i2c_id)
         return {

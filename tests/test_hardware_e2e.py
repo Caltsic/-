@@ -186,6 +186,10 @@ class TestHardwareE2E(unittest.TestCase):
         self.assertEqual(st["topology"]["vcm_addr"], 0x0C)
         self.assertTrue(st["topology"]["rkaiq_running"])
         self.assertEqual(st["topology"]["runtime_status"], "suspended")
+        self.assertTrue(st["low_power_idle"])
+        self.assertIsNotNone(st["vcm_state"])
+        self.assertTrue(st["vcm_state"]["power_down"])
+        self.assertEqual(st["vcm_state"]["coil_state"], "powered_down")
         pos, moving = _read_vcm_hw_state()
         self.assertEqual(pos, 0)
         self.assertFalse(moving)
@@ -525,6 +529,35 @@ class TestHardwareE2E(unittest.TestCase):
                             },
                         }
                     ),
+                    json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 5,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "camera_focus",
+                                "arguments": {"mode": "manual", "focus_pos": "macro", "keep_warm": True},
+                            },
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 6,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "camera_capture",
+                                "arguments": {
+                                    "output_path": str(Path(td) / "mcp_warm_macro.jpg"),
+                                    "resolution": "720p",
+                                    "zoom": 2.0,
+                                    "focus_mode": "keep",
+                                    "return_image": False,
+                                    "keep_warm": False,
+                                },
+                            },
+                        }
+                    ),
                 ]
             ) + "\n"
             mcp = subprocess.run(
@@ -536,11 +569,14 @@ class TestHardwareE2E(unittest.TestCase):
             )
             self.assertEqual(mcp.returncode, 0, msg=mcp.stderr)
             lines = [json.loads(line) for line in mcp.stdout.strip().splitlines() if line.strip()]
-            self.assertEqual(len(lines), 4)
+            self.assertEqual(len(lines), 6)
             self.assertEqual(lines[0]["result"]["serverInfo"]["name"], "tspi-imx415-cam")
+            self.assertIn("instructions", lines[0]["result"])
             self.assertEqual(len(lines[1]["result"]["tools"]), 6)
             status_json = json.loads(lines[2]["result"]["content"][0]["text"])
             self.assertEqual(status_json["topology"]["runtime_status"], "suspended")
+            self.assertTrue(status_json["low_power_idle"])
+            self.assertTrue(status_json["vcm_state"]["power_down"])
 
             cap_blocks = lines[3]["result"]["content"]
             cap_meta = json.loads(cap_blocks[0]["text"])
@@ -556,6 +592,20 @@ class TestHardwareE2E(unittest.TestCase):
             preview_bytes = base64.b64decode(cap_blocks[1]["data"])
             self.assertEqual(_jpeg_dimensions(preview_bytes), (720, 1280))
             self._assert_decoded_image_valid(preview_bytes, (720, 1280), fmt="jpeg", label="mcp_4k_rot90_preview")
+
+            # In-process MCP warm session: camera_focus(macro, keep_warm=True) -> camera_capture(keep, keep_warm=False)
+            foc_meta = json.loads(lines[4]["result"]["content"][0]["text"])
+            self.assertEqual(foc_meta["position"], 860)
+            self.assertTrue(foc_meta["warm_session"])
+            warm_cap = json.loads(lines[5]["result"]["content"][0]["text"])
+            self.assertEqual(warm_cap["focus"]["position"], 860)
+            self.assertEqual(warm_cap["sensor_power_after"], "suspended")
+            self.assertTrue(warm_cap["vcm_powered_down"])
+            self._assert_decoded_image_valid(
+                Path(warm_cap["path"]).read_bytes(), (1280, 720), fmt="jpeg", label="mcp_warm_macro_zoom2x"
+            )
+            self.assertEqual(read_sensor_runtime_status("5-0037"), "suspended")
+            self.assertEqual(_read_vcm_hw_state(), (0, False))
 
 
 if __name__ == "__main__":

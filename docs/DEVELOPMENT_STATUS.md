@@ -130,5 +130,18 @@
 
 ---
 
-## 六、后续协同开发约定（参见 `AGENTS.md`）
+## 六、PR #4 板端 Agent (`agy` / `codex`) 调用实测与体验/效率优化记录
+
+基于 RK3576 真机对比 `agy 1.6.4`（`gemini-4-neon-xhigh`）与 `codex 0.180.0`（`gpt-6.3-astra`）的多轮实拍、变焦、4K、微距+录像及控制台占锁实验，集中修复了以下 6 项端到端瓶颈：
+
+1. **消除 `vcm_state.power_down: false` 回读歧义（P0）**：DW9714 写入 `PD=1` 后 I2C 寄存器回读 `0x0000`，此前导致 `codex` 频繁花 4–5 条 Shell 翻查源码（多烧 70k–100k Token）或误报无法确认断电、`agy` 补调 `camera_power_off`。现于 `/run/tspi-cam/` 维护粘滞安全 VCM 断电状态标记，结合实时 I2C 读回（非零位置或运动标志始终优先）输出真实语义 `power_down` / `coil_state` 与原始 `raw_pd_bit`。
+2. **消除 MCP 协议上下文膨胀与 1080p/4K 内联图倒挂（P0）**：将 `DEFAULT_MAX_INLINE_BYTES` 由 `512 KiB` 下调至 `128 KiB`（全分辨率仍落盘 `output_path`，内联预览轻量快速）、精简 `TOOL_DEFINITIONS`（~7.3KB → ~4.3KB）、改用紧凑 JSON 并默认省略 `sweep_curve` 与全幅 `crop_rect`。
+3. **补齐 MCP `initialize.instructions` 与 `agy` 懒加载 `instructions.md`（P0）**：同时通过标准 MCP `initialize.result.instructions` 与板端 `~/.gemini/antigravity-cli/mcp/tspi_cam/instructions.md` 告知 Agent 免重复查状态、支持直接传 `rotation=0|90|180|270`（不再写脚本旋转）、以及 `agy` 传 `return_image=false` + `read_file(path)` 规避重复 base64 offload。
+4. **便捷旋转角配置（P1）**：保留默认 `0°` 不强绑安装角度，新增 `tspi-cam config --rotation 0|90|180|270` 与 `TSPI_CAM_DEFAULT_ROTATION`（单次调用传 `rotation` 始终优先覆盖），人机均可随时切换。
+5. **进程内自动休眠热会话 + 同 fd 快速热变焦（P1）**：`tspi-cam mcp` 内置 `MCPWarmSession`（默认 15s 空闲看门狗，EOF/SIGTERM/`keep_warm=false` 立即断电），无须常驻后台 daemon 即可让 `keep_warm=true` 与 `camera_focus -> camera_capture(keep)` 真正生效；热态切换 `zoom`/分辨率改为同 fd `STREAMOFF -> S_SELECTION -> S_FMT -> STREAMON` + 3 帧快速稳态，热变焦耗时由 ~790ms 降至 ~390–430ms。
+6. **可操作占锁报错与 MCP 快超时（P2）**：`DeviceBusyError` 解析 `/proc/<pid>/cmdline` 显示占锁进程名（如 `tspi-cam-console`）并给出操作提示，MCP 默认等锁超时缩至 `5.0s`。
+
+---
+
+## 七、后续协同开发约定（参见 `AGENTS.md`）
 - 本归档完成后，后续一切非微小改动均严格走 **独立分支 → GitHub PR → 拉起全新独立 Gemini 4 Neon 线程审阅 → 迭代修复并真机回归 → 审阅线程认可并合并关闭 PR** 的完整闭环。

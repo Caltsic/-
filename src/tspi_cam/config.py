@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
+import json
+import os
 from pathlib import Path
+import tempfile
 from typing import Any, Literal
 
 # IMX415 + RKISP v10 hardware constants (verified on TaishanPi 3M RK3576 Linux 6.1.99)
@@ -25,6 +28,8 @@ IMX415_BASE_VTS = IMX415_ACTIVE_HEIGHT + IMX415_BASE_VBLANK
 IMX415_BASE_FPS = 30.0
 
 DEFAULT_RUNTIME_DIR = Path("/run/tspi-cam")
+SYSTEM_CONFIG_PATH = Path("/etc/tspi-cam/config.json")
+VALID_ROTATIONS: tuple[int, ...] = (0, 90, 180, 270)
 
 RESOLUTION_PRESETS: dict[str, tuple[int, int]] = {
     "4k": (3840, 2160),
@@ -66,6 +71,86 @@ def align_down(value: int, step: int = ISP_STEP) -> int:
 def align_nearest(value: int, step: int = ISP_STEP) -> int:
     """Align integer to nearest multiple of `step`."""
     return ((value + step // 2) // step) * step
+
+
+def user_config_path() -> Path:
+    """Return per-user persistent preference path (`~/.config/tspi-cam/config.json`)."""
+    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    base = Path(xdg) if xdg else (Path.home() / ".config")
+    return base / "tspi-cam" / "config.json"
+
+
+def _parse_rotation_value(val: Any) -> Rotation | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    try:
+        deg = int(str(val).strip())
+    except (TypeError, ValueError):
+        return None
+    if deg in VALID_ROTATIONS:
+        return deg  # type: ignore[return-value]
+    return None
+
+
+def get_default_rotation() -> Rotation:
+    """Resolve optional persistent default rotation (0|90|180|270), defaulting to 0.
+
+    Priority: `TSPI_CAM_DEFAULT_ROTATION` env -> user config -> `/etc/tspi-cam/config.json` -> `0`.
+    Explicit per-call `rotation` arguments always take precedence over this default.
+    """
+    env_rot = _parse_rotation_value(os.environ.get("TSPI_CAM_DEFAULT_ROTATION"))
+    if env_rot is not None:
+        return env_rot
+    for cfg_path in (user_config_path(), SYSTEM_CONFIG_PATH):
+        try:
+            raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if isinstance(raw, dict):
+            rot = _parse_rotation_value(raw.get("default_rotation"))
+            if rot is not None:
+                return rot
+    return 0
+
+
+def set_default_rotation(rotation: int, path: Path | None = None) -> Path:
+    """Persist default rotation angle (0|90|180|270) atomically to config JSON."""
+    rot = _parse_rotation_value(rotation)
+    if rot is None:
+        raise ValueError(f"rotation must be one of {VALID_ROTATIONS}, got {rotation!r}")
+    target = Path(path) if path is not None else user_config_path()
+    existing: dict[str, Any] = {}
+    try:
+        loaded = json.loads(target.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            existing = loaded
+    except (OSError, json.JSONDecodeError):
+        pass
+    existing["default_rotation"] = int(rot)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=str(target.parent),
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = Path(fh.name)
+            json.dump(existing, fh, ensure_ascii=False, indent=2)
+            fh.write("\n")
+            fh.flush()
+        os.replace(tmp_path, target)
+        tmp_path = None
+    finally:
+        if tmp_path is not None and tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+    return target
 
 
 def resolve_focus_position(value: int | str | None) -> int | None:

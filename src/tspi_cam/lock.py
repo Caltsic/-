@@ -80,6 +80,42 @@ def _open_lock_file_sticky_safe(path: Path) -> int:
     raise OSError(errno.EAGAIN, f"Unable to open or create lock file {path}: {last_exc}")
 
 
+def _describe_lock_holder(pid_str: str) -> str:
+    """Resolve lock holder PID to a human/agent-actionable process description."""
+    raw = pid_str.strip()
+    if not raw:
+        return ""
+    if not raw.isdigit():
+        return f"pid {raw}"
+    proc_dir = Path("/proc") / raw
+    name = ""
+    try:
+        cmdline = (proc_dir / "cmdline").read_bytes().split(b"\x00")
+        args = [a.decode("utf-8", errors="ignore") for a in cmdline if a]
+        if args:
+            prog = Path(args[0]).name
+            if prog.startswith("python") and len(args) >= 2:
+                arg1 = args[1]
+                if arg1 == "-m" and len(args) >= 3:
+                    name = args[2]
+                elif not arg1.startswith("-"):
+                    name = Path(arg1).name
+                else:
+                    name = prog
+            else:
+                name = prog
+    except OSError:
+        pass
+    if not name:
+        try:
+            name = (proc_dir / "comm").read_text(encoding="utf-8", errors="ignore").strip()
+        except OSError:
+            pass
+    if name:
+        return f"pid {raw} ({name})"
+    return f"pid {raw}"
+
+
 class CameraLock:
     """Context manager acquiring an advisory flock with timeout."""
 
@@ -121,9 +157,12 @@ class CameraLock:
                     except OSError:
                         pass
                     os.close(fd)
+                    holder_desc = _describe_lock_holder(holder)
+                    hint = ""
+                    if holder_desc:
+                        hint = f" (held by {holder_desc}; close live preview or retry)"
                     raise DeviceBusyError(
-                        f"Camera lock {self.path} busy after {self.timeout_sec:.1f}s"
-                        + (f" (held by pid {holder})" if holder else "")
+                        f"Camera lock {self.path} busy after {self.timeout_sec:.1f}s{hint}"
                     ) from exc
                 time.sleep(0.05)
 

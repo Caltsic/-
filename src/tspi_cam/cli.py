@@ -19,8 +19,11 @@ from .config import (
     FOCUS_PRESETS,
     FocusConfig,
     RESOLUTION_PRESETS,
+    get_default_rotation,
     parse_resolution,
     resolve_focus_position,
+    set_default_rotation,
+    user_config_path,
 )
 from .daemon import CameraDaemon, DaemonClient, resolve_socket_path
 from .mcp_server import serve_stdio
@@ -80,7 +83,13 @@ def _add_common_capture_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--center", type=_parse_center, default=(0.5, 0.5), help="Zoom center cx,cy (0..1)")
     p.add_argument("--roi", type=_parse_roi, default=None, help="Explicit normalized crop x,y,w,h (0..1)")
     p.add_argument("--fps", type=float, default=30.0, help="Target FPS (1..30)")
-    p.add_argument("--rotation", type=int, choices=[0, 90, 180, 270], default=0, help="Output rotation degrees")
+    p.add_argument(
+        "--rotation",
+        type=int,
+        choices=[0, 90, 180, 270],
+        default=None,
+        help="Clockwise output rotation degrees (defaults to saved config or 0)",
+    )
     p.add_argument("--af", "--focus-mode", dest="focus_mode", choices=["auto", "manual", "keep", "off"], default="auto")
     p.add_argument(
         "--focus-pos", default=None,
@@ -94,6 +103,11 @@ def _add_common_capture_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--warmup", type=int, default=12, help="Max AE warmup frames")
     p.add_argument("--format", dest="image_format", choices=["jpeg", "jpg", "png", "nv12"], default="jpeg")
     p.add_argument("--quality", type=int, default=90, help="JPEG quality 1..100")
+
+
+def _effective_rotation(args: argparse.Namespace) -> int:
+    rot = getattr(args, "rotation", None)
+    return int(rot) if rot is not None else int(get_default_rotation())
 
 
 def _build_config_from_args(args: argparse.Namespace) -> CameraConfig:
@@ -111,7 +125,7 @@ def _build_config_from_args(args: argparse.Namespace) -> CameraConfig:
         zoom_center_x=args.center[0],
         zoom_center_y=args.center[1],
         crop_roi=args.roi,
-        rotation=args.rotation,
+        rotation=_effective_rotation(args),  # type: ignore[arg-type]
         image_format=getattr(args, "image_format", "jpeg"),
         jpeg_quality=getattr(args, "quality", 90),
         focus=FocusConfig(
@@ -138,7 +152,7 @@ def _daemon_capture_params(args: argparse.Namespace, focus_pos: int | None) -> d
         "zoom_center_y": args.center[1],
         "crop_roi": list(args.roi) if args.roi else None,
         "fps": args.fps,
-        "rotation": args.rotation,
+        "rotation": _effective_rotation(args),
         "focus_mode": "manual" if (focus_pos is not None and args.focus_mode == "auto") else args.focus_mode,
         "focus_pos": focus_pos,
         "focus_roi": list(args.focus_roi),
@@ -242,7 +256,7 @@ def _cmd_video(args: argparse.Namespace) -> int:
             "zoom_center_x": args.center[0],
             "zoom_center_y": args.center[1],
             "crop_roi": list(args.roi) if args.roi else None,
-            "rotation": args.rotation,
+            "rotation": _effective_rotation(args),
             "codec": args.codec,
             "bitrate_kbps": args.bitrate,
             "focus_mode": focus_mode,
@@ -264,7 +278,7 @@ def _cmd_video(args: argparse.Namespace) -> int:
         zoom_center_x=args.center[0],
         zoom_center_y=args.center[1],
         crop_roi=args.roi,
-        rotation=args.rotation,
+        rotation=_effective_rotation(args),  # type: ignore[arg-type]
         focus=FocusConfig(
             mode=focus_mode,
             position=focus_pos,
@@ -337,6 +351,19 @@ def _cmd_daemon_stop(args: argparse.Namespace) -> int:
         return 0
     res = client.call("shutdown")
     _emit(res, args.json)
+    return 0
+
+
+def _cmd_config(args: argparse.Namespace) -> int:
+    saved_path: str | None = None
+    if args.rotation is not None:
+        p = set_default_rotation(args.rotation)
+        saved_path = str(p)
+    payload: dict[str, Any] = {
+        "default_rotation": get_default_rotation(),
+        "config_path": saved_path or str(user_config_path()),
+    }
+    _emit(payload, args.json)
     return 0
 
 
@@ -441,7 +468,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_vid.add_argument("--zoom", type=float, default=1.0)
     p_vid.add_argument("--center", type=_parse_center, default=(0.5, 0.5))
     p_vid.add_argument("--roi", type=_parse_roi, default=None)
-    p_vid.add_argument("--rotation", type=int, choices=[0, 90, 180, 270], default=0)
+    p_vid.add_argument("--rotation", type=int, choices=[0, 90, 180, 270], default=None)
     p_vid.add_argument("--codec", choices=["h264", "h265"], default="h264")
     p_vid.add_argument("--bitrate", type=int, default=8000, help="Bitrate in kbps")
     p_vid.add_argument("--af", "--focus-mode", dest="focus_mode", choices=["auto", "manual", "off"], default="auto")
@@ -474,8 +501,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_ds.add_argument("--json", action="store_true")
     p_ds.set_defaults(func=_cmd_daemon_stop)
 
+    p_cfg = sub.add_parser("config", help="View or set persistent camera defaults (e.g. default rotation angle)")
+    p_cfg.add_argument(
+        "--rotation",
+        type=int,
+        choices=[0, 90, 180, 270],
+        default=None,
+        help="Persist default clockwise rotation (0|90|180|270); per-call --rotation always overrides",
+    )
+    p_cfg.add_argument("--json", action="store_true")
+    p_cfg.set_defaults(func=_cmd_config)
+
     p_mcp = sub.add_parser("mcp", help="Run Model Context Protocol (MCP) stdio server for on-board AI agents")
-    p_mcp.set_defaults(func=lambda a: (serve_stdio(a.socket), 0)[1])
+    p_mcp.add_argument(
+        "--idle-timeout",
+        type=float,
+        default=None,
+        help="In-process warm session auto-sleep timeout in seconds when keep_warm=true (default: 15s)",
+    )
+    p_mcp.set_defaults(func=lambda a: (serve_stdio(a.socket, idle_timeout_sec=a.idle_timeout), 0)[1])
 
     p_stf = sub.add_parser("selftest", help="Run live hardware self-test (AF, 1080p, 2x zoom, PM suspend)")
     p_stf.add_argument("--json", action="store_true")
