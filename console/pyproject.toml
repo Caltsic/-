@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tspi-imx415-cam-console"
+version = "0.1.0"
+description = "Optional, decoupled lightweight visual web console for the TaishanPi RK3576 IMX415 camera driver"
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "MIT"}
+authors = [
+    {name = "Caltsic"}
+]
+keywords = ["rk3576", "imx415", "taishanpi", "camera", "console", "web-ui"]
+dependencies = [
+    "tspi-imx415-cam>=0.2.0",
+]
+
+[project.scripts]
+tspi-cam-console = "tspi_cam_console.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+tspi_cam_console = ["static/*"]

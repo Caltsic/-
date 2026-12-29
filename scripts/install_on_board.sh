@@ -3,6 +3,23 @@ set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 INSTALL_ROOT="/opt/imx415-cam"
+WITH_CONSOLE=0
+
+for arg in "$@"; do
+    case "${arg}" in
+        --with-console)
+            WITH_CONSOLE=1
+            ;;
+        -h|--help)
+            echo "Usage: $0 [--with-console]"
+            exit 0
+            ;;
+        *)
+            echo "Unknown option: ${arg}" >&2
+            exit 2
+            ;;
+    esac
+done
 
 echo "[1/5] Syncing source cleanly to ${INSTALL_ROOT}..."
 mkdir -p "${INSTALL_ROOT}"
@@ -49,3 +66,12 @@ if command -v agy >/dev/null 2>&1 && id lckfb >/dev/null 2>&1; then
 fi
 
 echo "Done! Verify with: tspi-cam status --json"
+
+if [ "${WITH_CONSOLE}" -eq 1 ]; then
+    if [ -f "${REPO_DIR}/console/scripts/install_console.sh" ]; then
+        echo "[optional] Installing decoupled camera web console..."
+        bash "${REPO_DIR}/console/scripts/install_console.sh"
+    else
+        echo "[optional] console/ directory not present; skipping optional console install."
+    fi
+fi

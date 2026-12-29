@@ -1,0 +1,310 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>TSPI·IMX415 // Optical Camera Console</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <div class="chassis">
+    <!-- Top Optical Telemetry Bar -->
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-dot" id="sensor-dot"></span>
+        <div>
+          <div class="brand-title">TSPI · IMX415 <span class="brand-tag">OPTICAL CONSOLE</span></div>
+          <div class="brand-sub" id="topo-summary">RK3576 MIPI-CSI · 8MP 105° AF · Zero Idle Power</div>
+        </div>
+      </div>
+
+      <div class="status-strip">
+        <div class="pill" id="pm-pill" title="IMX415 Linux Runtime PM Status">
+          <span class="pill-k">SENSOR</span>
+          <span class="pill-v" id="pm-value">--</span>
+        </div>
+        <div class="pill" id="vcm-pill" title="DW9714 VCM Actuator (i2c-5 0x0c)">
+          <span class="pill-k">VCM 0x0C</span>
+          <span class="pill-v" id="vcm-value">--</span>
+        </div>
+        <div class="pill" id="preview-pill" title="Live MJPEG Viewfinder State">
+          <span class="pill-k">STREAM</span>
+          <span class="pill-v" id="preview-value">IDLE</span>
+        </div>
+        <button class="btn btn-ghost btn-sm" id="btn-token" hidden>TOKEN</button>
+        <button class="btn btn-ghost btn-sm" id="btn-refresh" title="Non-intrusive hardware status check">刷新状态</button>
+        <button class="btn btn-danger btn-sm" id="btn-power-off" title="Stop stream, suspend IMX415, cut VCM PD=1">立即断电</button>
+      </div>
+    </header>
+
+    <!-- Main Asymmetric Optical Bench -->
+    <main class="workspace">
+      <!-- Left: Viewfinder Stage + Action Bar + Media Strip -->
+      <section class="stage-col">
+        <div class="viewfinder-shell">
+          <div class="vf-hud vf-hud-tl">
+            <span class="vf-badge" id="vf-mode-badge">STANDBY · 0 mA</span>
+            <span class="vf-meta" id="vf-dims-badge">1920×1080 · 1.0x</span>
+          </div>
+          <div class="vf-hud vf-hud-tr">
+            <label class="hud-toggle" title="Toggle rule-of-thirds overlay">
+              <input type="checkbox" id="chk-grid" checked /> 网格
+            </label>
+            <div class="seg-mini" title="Click viewfinder behavior">
+              <button class="seg-mini-btn active" data-click-mode="zoom">点选缩放中心</button>
+              <button class="seg-mini-btn" data-click-mode="focus">点选对焦框</button>
+            </div>
+          </div>
+
+          <!-- Corner viewfinder brackets -->
+          <span class="corner c-tl"></span>
+          <span class="corner c-tr"></span>
+          <span class="corner c-bl"></span>
+          <span class="corner c-br"></span>
+
+          <div class="viewfinder" id="viewfinder">
+            <div class="vf-standby" id="vf-standby">
+              <div class="lens-ring">
+                <div class="lens-core"></div>
+              </div>
+              <div class="standby-title">传感器休眠待命中（零空闲功耗）</div>
+              <div class="standby-desc">点击下方 <b>按需拍照</b> 瞬间唤醒并拍完即睡，或开启 <b>实时取景</b> 直观调焦与变焦（关闭页面或空闲后自动断电）。</div>
+            </div>
+
+            <img id="vf-image" alt="IMX415 Viewfinder" hidden />
+            <video id="vf-video" controls playsinline hidden></video>
+
+            <div class="vf-grid" id="vf-grid"></div>
+            <div class="vf-focus-box" id="vf-focus-box" hidden><span>AF</span></div>
+            <div class="vf-reticle" id="vf-reticle" hidden></div>
+
+            <div class="vf-busy" id="vf-busy" hidden>
+              <span class="spinner"></span>
+              <span id="vf-busy-text">处理中...</span>
+            </div>
+          </div>
+
+          <div class="vf-hud vf-hud-bl">
+            <span id="vf-caption">等待操作</span>
+          </div>
+          <div class="vf-hud vf-hud-br">
+            <a id="vf-download" class="vf-link" href="#" download hidden>下载原文件</a>
+          </div>
+        </div>
+
+        <!-- Primary Tactile Shutter Bar -->
+        <div class="action-bar">
+          <button class="btn btn-primary btn-shutter" id="btn-snap">
+            <span class="shutter-ring"></span>
+            按需拍照
+          </button>
+          <button class="btn btn-amber" id="btn-preview">开启实时取景</button>
+          <button class="btn btn-secondary" id="btn-af">自动对焦</button>
+          <button class="btn btn-secondary" id="btn-burst">三连拍</button>
+          <button class="btn btn-record" id="btn-video">录制 MP4</button>
+        </div>
+
+        <!-- Toast / Error Feedback -->
+        <div class="toast" id="toast" hidden></div>
+
+        <!-- Filmstrip Gallery -->
+        <div class="panel gallery-panel">
+          <div class="panel-head">
+            <span>最近拍摄记录</span>
+            <span class="mono-dim" id="gallery-count">0 files</span>
+          </div>
+          <div class="gallery-strip" id="gallery-strip">
+            <div class="gallery-empty">暂无拍摄文件</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Right: Precision Camera Control Deck -->
+      <aside class="deck-col">
+        <!-- 1. Optics & Framing -->
+        <div class="panel">
+          <div class="panel-head">
+            <span>01 // 画面与硬件 ISP 变焦</span>
+            <span class="lossless-tag" id="lossless-tag">4K 无损区域</span>
+          </div>
+
+          <div class="field">
+            <label>输出分辨率</label>
+            <div class="pill-group" id="res-group">
+              <button class="opt-btn" data-res="4k">4K</button>
+              <button class="opt-btn" data-res="2k">2K</button>
+              <button class="opt-btn active" data-res="1080p">1080p</button>
+              <button class="opt-btn" data-res="720p">720p</button>
+              <button class="opt-btn" data-res="480p">480p</button>
+            </div>
+          </div>
+
+          <div class="field">
+            <div class="field-row">
+              <label for="rng-zoom">ISP 硬件变焦</label>
+              <span class="mono-val" id="val-zoom">1.0x</span>
+            </div>
+            <input type="range" id="rng-zoom" min="1.0" max="8.0" step="0.1" value="1.0" />
+            <div class="field-sub">
+              <span class="mono-dim" id="val-center">中心 (0.50, 0.50)</span>
+              <button class="link-btn" id="btn-reset-center">居中重置</button>
+            </div>
+          </div>
+
+          <div class="field two-col">
+            <div>
+              <label>旋转角度</label>
+              <div class="pill-group compact" id="rot-group">
+                <button class="opt-btn active" data-rot="0">0°</button>
+                <button class="opt-btn" data-rot="90">90°</button>
+                <button class="opt-btn" data-rot="180">180°</button>
+                <button class="opt-btn" data-rot="270">270°</button>
+              </div>
+            </div>
+            <div>
+              <label>传感器翻转</label>
+              <div class="switch-row">
+                <label class="chip-check"><input type="checkbox" id="chk-hflip" /> H-Flip</label>
+                <label class="chip-check"><input type="checkbox" id="chk-vflip" /> V-Flip</label>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 2. DW9714 VCM Focus Control -->
+        <div class="panel">
+          <div class="panel-head">
+            <span>02 // DW9714 音圈对焦</span>
+            <span class="mono-dim" id="af-summary">AF 就绪</span>
+          </div>
+
+          <div class="field">
+            <label>对焦模式</label>
+            <div class="pill-group" id="af-mode-group">
+              <button class="opt-btn active" data-af="auto">自动 AF</button>
+              <button class="opt-btn" data-af="manual">手动 DAC</button>
+              <button class="opt-btn" data-af="keep">保持</button>
+              <button class="opt-btn" data-af="off">断电关闭</button>
+            </div>
+          </div>
+
+          <div class="field">
+            <div class="field-row">
+              <label for="rng-focus">手动位置 (0 无穷远 → 1023 微距)</label>
+              <span class="mono-val" id="val-focus">0</span>
+            </div>
+            <input type="range" id="rng-focus" min="0" max="1023" step="1" value="0" />
+            <div class="pill-group compact mt-6" id="focus-preset-group">
+              <button class="opt-btn" data-fpos="0">∞ 远景</button>
+              <button class="opt-btn" data-fpos="40">远 40</button>
+              <button class="opt-btn" data-fpos="260">中 260</button>
+              <button class="opt-btn" data-fpos="560">近 560</button>
+              <button class="opt-btn" data-fpos="860">微距 860</button>
+            </div>
+          </div>
+
+          <!-- Inline SVG Sharpness Curve -->
+          <div class="af-chart-wrap" id="af-chart-wrap">
+            <div class="af-chart-head">
+              <span>CDAF 清晰度扫描曲线</span>
+              <span class="mono-dim" id="af-curve-meta">尚未扫描</span>
+            </div>
+            <svg id="af-chart" viewBox="0 0 320 74" preserveAspectRatio="none"></svg>
+          </div>
+        </div>
+
+        <!-- 3. Exposure, Image & Video -->
+        <div class="panel">
+          <div class="panel-head">
+            <span>03 // 曝光、格式与视频</span>
+            <label class="chip-check"><input type="checkbox" id="chk-ae" checked /> 自动 AE</label>
+          </div>
+
+          <div class="manual-exp" id="manual-exp-box">
+            <div class="field">
+              <div class="field-row">
+                <label for="rng-exp">曝光行数 (4..2242)</label>
+                <span class="mono-val" id="val-exp">800</span>
+              </div>
+              <input type="range" id="rng-exp" min="4" max="2242" step="10" value="800" disabled />
+            </div>
+            <div class="field">
+              <div class="field-row">
+                <label for="rng-gain">模拟增益 (0..240)</label>
+                <span class="mono-val" id="val-gain">40</span>
+              </div>
+              <input type="range" id="rng-gain" min="0" max="240" step="2" value="40" disabled />
+            </div>
+          </div>
+
+          <div class="field two-col">
+            <div>
+              <label for="sel-format">图像格式</label>
+              <select id="sel-format">
+                <option value="jpeg" selected>JPEG (MPP 硬件)</option>
+                <option value="png">PNG (无损)</option>
+              </select>
+            </div>
+            <div>
+              <div class="field-row">
+                <label for="rng-quality">JPEG 质量</label>
+                <span class="mono-val" id="val-quality">90</span>
+              </div>
+              <input type="range" id="rng-quality" min="10" max="100" step="1" value="90" />
+            </div>
+          </div>
+
+          <div class="field three-col">
+            <div>
+              <label for="num-fps">帧率 FPS</label>
+              <input type="number" id="num-fps" min="1" max="30" step="1" value="30" />
+            </div>
+            <div>
+              <label for="num-dur">录像秒数</label>
+              <input type="number" id="num-dur" min="1" max="60" step="1" value="3" />
+            </div>
+            <div>
+              <label for="sel-codec">视频编码</label>
+              <select id="sel-codec">
+                <option value="h264" selected>H.264</option>
+                <option value="h265">H.265</option>
+              </select>
+            </div>
+          </div>
+        </div>
+
+        <!-- 4. Telemetry Readout -->
+        <div class="panel">
+          <div class="panel-head">
+            <span>04 // 实时遥测与功耗验证</span>
+            <button class="link-btn" id="btn-toggle-json">原始 JSON</button>
+          </div>
+          <div class="telemetry-grid" id="telemetry-grid">
+            <div class="t-cell"><span>耗时</span><b id="t-ms">--</b></div>
+            <div class="t-cell"><span>尺寸</span><b id="t-dim">--</b></div>
+            <div class="t-cell"><span>大小</span><b id="t-size">--</b></div>
+            <div class="t-cell"><span>亮度 / 锐度</span><b id="t-sharp">--</b></div>
+            <div class="t-cell"><span>拍后传感器</span><b id="t-pm">--</b></div>
+            <div class="t-cell"><span>VCM 断电</span><b id="t-vcm">--</b></div>
+          </div>
+          <pre class="json-drawer" id="json-drawer" hidden>{}</pre>
+        </div>
+      </aside>
+    </main>
+  </div>
+
+  <!-- Optional Auth Token Modal (only shown when server requires --token) -->
+  <div class="modal-backdrop" id="token-modal" hidden>
+    <div class="modal">
+      <div class="modal-title">控制台访问认证</div>
+      <p class="modal-desc">当前服务端启用了访问令牌（<code>--token</code>），请输入令牌后继续。</p>
+      <input type="password" id="inp-token" placeholder="输入 Console Token..." autocomplete="off" />
+      <div class="modal-actions">
+        <button class="btn btn-primary btn-sm" id="btn-save-token">保存并连接</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

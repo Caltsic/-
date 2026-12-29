@@ -1,0 +1,15 @@
+[Unit]
+Description=TaishanPi RK3576 IMX415 Optional Visual Camera Console
+After=network-online.target
+
+[Service]
+Type=simple
+User=lckfb
+Group=video
+SupplementaryGroups=i2c
+ExecStart=/usr/local/bin/tspi-cam-console --host 127.0.0.1 --port 8080 --idle-timeout 30
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
