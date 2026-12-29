@@ -1,14 +1,18 @@
-"""Rockchip MPP hardware-accelerated JPEG/PNG image and H.264/H.265 video encoder.
+"""Image (JPEG/PNG) and Rockchip MPP hardware H.264/H.265 video encoder.
 
 Features:
-  - Fast in-process PyGObject (`gi.repository.Gst`) MPP hardware encoding (`mppjpegenc`
-    with `q-factor`, hardware `rotation`, and optional hardware downscale) — ~20-60ms
-    with zero temp files and zero subprocess fork overhead.
-  - C-level stdout redirection around native Rockchip `librga`/`libmpp` calls so library
-    banners (e.g. `rga_api version ...`) never pollute CLI `--json` or MCP JSON-RPC stdout.
+  - Fast in-process PyGObject (`gi.repository.Gst`) JPEG/PNG encoding using
+    `videoconvert ! jpegenc` (~33ms 720p / ~68ms 1080p / ~128ms 4K; ~40ms rotated 4K
+    preview via pre-rotation downscaling) with zero temp files and zero subprocess fork
+    overhead. Rockchip's `mppjpegenc` on RK3576 Debian 12 emits valid JPEG headers with
+    corrupt entropy streams (undecodable by `jpegdec` and rendered solid gray in browsers),
+    so it is disabled by default unless explicitly opted in via `TSPI_CAM_ALLOW_MPP_JPEG=1`.
+  - C-level stdout redirection around native GStreamer/Rockchip calls so library banners
+    (e.g. `rga_api version ...`) never pollute CLI `--json` or MCP JSON-RPC stdout.
   - Safe `gst-launch-1.0` fallback using sanitized temp paths (immune to spaces, quotes,
     and GStreamer metacharacters in user output paths) and Popen process termination on
     `BaseException`/timeout (zero orphaned processes holding `/dev/video42`).
+  - Hardware H.264/H.265 MP4 video recording (`mpph264enc` / `mpph265enc`).
   - Pure-Python MP4 box parser (`probe_mp4_info`) for verifying actual container FPS,
     duration, frame count, and dimensions.
 """
@@ -119,6 +123,36 @@ def _get_gi_gst() -> Any | None:
     return _GI_GST
 
 
+def _allow_mpp_jpeg() -> bool:
+    """Return True only when explicitly opted into Rockchip `mppjpegenc`.
+
+    Empirically on RK3576 Debian 12 (`gst-rockchip`), `mppjpegenc` emits JPEG files with
+    valid SOI/SOF headers whose entropy streams fail `jpegdec` decoding and render solid
+    gray in browsers. In-process `gi` `videoconvert ! jpegenc` is pixel-accurate and fast
+    (~33ms 720p, ~68ms 1080p, ~128ms 4K), so it is used by default.
+    """
+    return os.environ.get("TSPI_CAM_ALLOW_MPP_JPEG", "").strip().lower() in ("1", "true", "yes")
+
+
+def _validate_target_size(
+    target_width: int | None,
+    target_height: int | None,
+) -> tuple[int, int] | None:
+    """Validate optional post-rotation target resize dimensions."""
+    if target_width is None and target_height is None:
+        return None
+    if target_width is None or target_height is None:
+        raise ValueError("target_width and target_height must both be provided together.")
+    if isinstance(target_width, bool) or isinstance(target_height, bool):
+        raise ValueError(
+            f"target_width and target_height must be positive integers, got ({target_width!r}, {target_height!r})."
+        )
+    tw, th = int(target_width), int(target_height)
+    if tw <= 0 or th <= 0:
+        raise ValueError(f"target_width and target_height must be > 0, got ({tw}, {th}).")
+    return tw, th
+
+
 @functools.lru_cache(maxsize=32)
 def _has_gst_element(name: str) -> bool:
     Gst = _get_gi_gst()
@@ -205,6 +239,7 @@ def _encode_nv12_via_gi(
     target_height: int | None = None,
 ) -> bytes | None:
     """In-process PyGObject GStreamer fast path (zero temp files, zero fork latency)."""
+    target_dims = _validate_target_size(target_width, target_height)
     Gst = _get_gi_gst()
     if Gst is None:
         return None
@@ -213,7 +248,11 @@ def _encode_nv12_via_gi(
         with _suppress_native_stdout():
             attempts: list[str]
             if fmt == "jpeg":
-                attempts = ["mppjpegenc", "jpegenc"] if _has_gst_element("mppjpegenc") else ["jpegenc"]
+                attempts = (
+                    ["mppjpegenc", "jpegenc"]
+                    if (_allow_mpp_jpeg() and _has_gst_element("mppjpegenc"))
+                    else ["jpegenc"]
+                )
             elif fmt == "png":
                 attempts = ["pngenc"]
             else:
@@ -254,31 +293,55 @@ def _encode_nv12_via_gi(
                             if vf is not None:
                                 vf.set_property("method", flip_method)
                                 chain.append(vf)
-                        if target_width and target_height and "width" in props and "height" in props:
-                            enc.set_property("width", int(target_width))
-                            enc.set_property("height", int(target_height))
+                        if target_dims is not None:
+                            if "width" in props and "height" in props:
+                                enc.set_property("width", target_dims[0])
+                                enc.set_property("height", target_dims[1])
+                            else:
+                                last_err = "mppjpegenc lacks width/height resize properties"
+                                continue
                         chain.append(enc)
                     elif enc_kind == "jpegenc":
+                        tw, th = target_dims if target_dims is not None else (0, 0)
+                        scale_before_flip = bool(tw and th and (tw * th <= width * height))
+                        if scale_before_flip:
+                            pre_w, pre_h = (th, tw) if rotation in (90, 270) else (tw, th)
+                            vs = Gst.ElementFactory.make("videoscale", "scale")
+                            cf = Gst.ElementFactory.make("capsfilter", "scaps")
+                            if vs is None or cf is None:
+                                last_err = "Failed to create videoscale/capsfilter for jpegenc downscale"
+                                continue
+                            cf.set_property(
+                                "caps",
+                                Gst.Caps.from_string(
+                                    f"video/x-raw,width={pre_w},height={pre_h}"
+                                ),
+                            )
+                            chain.extend([vs, cf])
                         if flip_method:
                             vf = Gst.ElementFactory.make("videoflip", "flip")
                             if vf is None:
+                                last_err = "Failed to create videoflip for jpegenc"
                                 continue
                             vf.set_property("method", flip_method)
                             chain.append(vf)
-                        if target_width and target_height:
+                        if tw and th and not scale_before_flip:
                             vs = Gst.ElementFactory.make("videoscale", "scale")
                             cf = Gst.ElementFactory.make("capsfilter", "scaps")
-                            if vs is not None and cf is not None:
-                                cf.set_property(
-                                    "caps",
-                                    Gst.Caps.from_string(
-                                        f"video/x-raw,width={int(target_width)},height={int(target_height)}"
-                                    ),
-                                )
-                                chain.extend([vs, cf])
+                            if vs is None or cf is None:
+                                last_err = "Failed to create videoscale/capsfilter for jpegenc upscale"
+                                continue
+                            cf.set_property(
+                                "caps",
+                                Gst.Caps.from_string(
+                                    f"video/x-raw,width={tw},height={th}"
+                                ),
+                            )
+                            chain.extend([vs, cf])
                         vc = Gst.ElementFactory.make("videoconvert", "vc")
                         enc = Gst.ElementFactory.make("jpegenc", "enc")
                         if vc is None or enc is None:
+                            last_err = "Failed to create videoconvert/jpegenc"
                             continue
                         enc.set_property("quality", max(1, min(100, int(jpeg_quality))))
                         chain.extend([vc, enc])
@@ -356,13 +419,15 @@ def encode_nv12_frame(
     target_width: int | None = None,
     target_height: int | None = None,
 ) -> bytes:
-    """Encode an NV12 frame into JPEG (via Rockchip MPP hardware), PNG, or raw NV12.
+    """Encode an NV12 frame into JPEG, PNG, or raw NV12.
 
-    Prefers the zero-temp-file in-process PyGObject GStreamer path (~20-60ms),
-    falling back transparently to a path-safe `gst-launch-1.0` subprocess.
-    If `output_path` is provided, writes atomically to `output_path` and returns bytes.
+    Prefers the zero-temp-file in-process PyGObject GStreamer path (`videoconvert ! jpegenc`
+    by default, ~33ms 720p / ~68ms 1080p / ~128ms 4K), falling back transparently to a
+    path-safe `gst-launch-1.0` subprocess. If `output_path` is provided, writes atomically
+    to `output_path` and returns bytes.
     """
     fmt = "jpeg" if output_format == "jpg" else output_format
+    target_dims = _validate_target_size(target_width, target_height)
     packed = _repack_nv12(nv12_data, width, height, bytesperline)
 
     if fmt == "nv12":
@@ -393,6 +458,7 @@ def encode_nv12_frame(
 
         flip_method = _rotation_to_videoflip(rotation)
         qfactor = max(1, min(99, int(jpeg_quality)))
+        q_sw = max(1, min(100, int(jpeg_quality)))
 
         with _safe_gst_tmpdir("tspi_cam_enc_") as tmpdir:
             raw_in = Path(tmpdir) / "frame.nv12"
@@ -416,27 +482,37 @@ def encode_nv12_frame(
                     mpp_args = ["!", "mppjpegenc", f"q-factor={qfactor}"]
                     if rotation:
                         mpp_args.append(f"rotation={int(rotation)}")
-                    if target_width and target_height:
-                        mpp_args.extend([f"width={int(target_width)}", f"height={int(target_height)}"])
+                    if target_dims is not None:
+                        mpp_args.extend([f"width={target_dims[0]}", f"height={target_dims[1]}"])
                     pipe += mpp_args
                 else:
+                    tw, th = target_dims if (fmt == "jpeg" and target_dims is not None) else (0, 0)
+                    scale_before_flip = bool(tw and th and (tw * th <= width * height))
+                    if scale_before_flip:
+                        pre_w, pre_h = (th, tw) if rotation in (90, 270) else (tw, th)
+                        pipe += [
+                            "!",
+                            "videoscale",
+                            "!",
+                            f"video/x-raw,width={pre_w},height={pre_h}",
+                        ]
                     if flip_method:
                         pipe += ["!", "videoflip", f"method={flip_method}"]
                     if fmt == "jpeg":
-                        if target_width and target_height:
+                        if tw and th and not scale_before_flip:
                             pipe += [
                                 "!",
                                 "videoscale",
                                 "!",
-                                f"video/x-raw,width={int(target_width)},height={int(target_height)}",
+                                f"video/x-raw,width={tw},height={th}",
                             ]
-                        pipe += ["!", "videoconvert", "!", "jpegenc", f"quality={jpeg_quality}"]
+                        pipe += ["!", "videoconvert", "!", "jpegenc", f"quality={q_sw}"]
                     else:
                         pipe += ["!", "videoconvert", "!", "pngenc"]
                 pipe += ["!", "filesink", f"location={enc_out}"]
                 return pipe
 
-            use_mpp = fmt == "jpeg" and _has_gst_element("mppjpegenc")
+            use_mpp = fmt == "jpeg" and _allow_mpp_jpeg() and _has_gst_element("mppjpegenc")
             rc1, _, err1 = _run_gst_subprocess(_build_sub_pipeline(use_mpp), timeout_sec=20.0)
             if rc1 != 0 or not enc_out.exists() or enc_out.stat().st_size == 0:
                 if use_mpp:

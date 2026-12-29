@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import math
 import os
 import tempfile
 import threading
@@ -22,6 +23,94 @@ def _read_vcm_hw_state() -> tuple[int, bool]:
     with DW9714VCM(bus=5, addr=0x0C, power_down_on_close=False) as vcm:
         st = vcm.read_state()
         return st.position, st.moving
+
+
+def _parse_multipart_boundary(content_type: str) -> bytes:
+    """Extract the RFC 2046 boundary delimiter (`--<boundary>\\r\\n`) from Content-Type."""
+    for part in content_type.split(";")[1:]:
+        part = part.strip()
+        if part.lower().startswith("boundary="):
+            raw = part.split("=", 1)[1].strip().strip('"')
+            if not raw:
+                break
+            token = raw if raw.startswith("--") else f"--{raw}"
+            return (token + "\r\n").encode("ascii")
+    raise AssertionError(f"Missing multipart boundary in Content-Type: {content_type!r}")
+
+
+def _extract_first_mjpeg_frame(buf: bytes, marker: bytes) -> bytes:
+    """Parse HTTP multipart/x-mixed-replace framing (boundary, headers, exact Content-Length)."""
+    start = buf.find(marker)
+    if start < 0:
+        raise AssertionError(f"MJPEG multipart boundary {marker!r} not found")
+    hdr_start = start + len(marker)
+    hdr_end = buf.find(b"\r\n\r\n", hdr_start)
+    if hdr_end < 0:
+        raise AssertionError("Incomplete MJPEG part headers")
+    headers: dict[str, str] = {}
+    for line in buf[hdr_start:hdr_end].decode("ascii", errors="strict").split("\r\n"):
+        if ":" in line:
+            k, v = line.split(":", 1)
+            headers[k.strip().lower()] = v.strip()
+    if "image/jpeg" not in headers.get("content-type", "").lower():
+        raise AssertionError(f"Unexpected MJPEG part Content-Type: {headers!r}")
+    if "content-length" not in headers:
+        raise AssertionError(f"Missing Content-Length header in MJPEG part: {headers!r}")
+    clen = int(headers["content-length"])
+    if clen <= 0:
+        raise AssertionError(f"Invalid Content-Length: {clen}")
+    body_start = hdr_end + 4
+    body_end = body_start + clen
+    if len(buf) < body_end:
+        raise AssertionError(f"Truncated MJPEG body: have {len(buf) - body_start}, expected {clen}")
+    payload = buf[body_start:body_end]
+    if not (payload.startswith(b"\xff\xd8") and payload.endswith(b"\xff\xd9")):
+        raise AssertionError("Multipart Content-Length slice is not a complete SOI..EOI JPEG")
+    return payload
+
+
+def _decode_jpeg_stats(data: bytes) -> tuple[int, int, int, int, float, float]:
+    """Decode JPEG via GStreamer and return (width, height, min, max, mean, std)."""
+    import gi  # type: ignore
+
+    gi.require_version("Gst", "1.0")
+    from gi.repository import Gst  # type: ignore
+
+    Gst.init(None)
+    pipe = Gst.parse_launch(
+        "appsrc name=s format=time ! jpegdec ! videoconvert ! video/x-raw,format=GRAY8 ! appsink name=k sync=false"
+    )
+    try:
+        src = pipe.get_by_name("s")
+        sink = pipe.get_by_name("k")
+        if pipe.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE:
+            raise AssertionError("Failed to start jpegdec pipeline")
+        src.emit("push-buffer", Gst.Buffer.new_wrapped(data))
+        src.emit("end-of-stream")
+        sample = sink.emit("try-pull-sample", 8 * Gst.SECOND)
+        if sample is None:
+            raise AssertionError(f"jpegdec failed to decode console JPEG ({len(data)} bytes)")
+        caps = sample.get_caps().get_structure(0)
+        ok_w, w = caps.get_int("width")
+        ok_h, h = caps.get_int("height")
+        if not (ok_w and ok_h):
+            raise AssertionError("Decoded JPEG missing width/height caps")
+        buf = sample.get_buffer()
+        ok_m, info = buf.map(Gst.MapFlags.READ)
+        if not ok_m:
+            raise AssertionError("Failed to map decoded JPEG buffer")
+        try:
+            raw = bytes(info.data)
+        finally:
+            buf.unmap(info)
+        step = max(1, len(raw) // 10000)
+        pts = raw[::step]
+        mn, mx = min(pts), max(pts)
+        mean = sum(pts) / len(pts)
+        std = math.sqrt(sum((p - mean) ** 2 for p in pts) / len(pts))
+        return int(w), int(h), int(mn), int(mx), float(mean), float(std)
+    finally:
+        pipe.set_state(Gst.State.NULL)
 
 
 @unittest.skipUnless(HAS_HARDWARE, "Requires RK3576 board with IMX415 MIPI-CSI camera")
@@ -91,6 +180,11 @@ class TestConsoleHardwareE2E(unittest.TestCase):
         self.assertEqual(st_m, 200)
         self.assertIn("image/jpeg", hdrs_m["content-type"])
         self.assertTrue(jpeg.startswith(b"\xff\xd8") and jpeg.endswith(b"\xff\xd9"))
+        dw, dh, mn, mx, mean, std = _decode_jpeg_stats(jpeg)
+        self.assertEqual((dw, dh), (1920, 1080))
+        self.assertGreater(mx, mn, msg="Console captured JPEG decoded to flat gray")
+        if mean >= 10.0:
+            self.assertGreaterEqual(std, 1.0, msg=f"Console captured JPEG has low variance std={std:.2f}")
         self.assertEqual(_read_vcm_hw_state(), (0, False))
 
     def test_03_live_mjpeg_preview_and_auto_powerdown_on_disconnect(self) -> None:
@@ -100,9 +194,11 @@ class TestConsoleHardwareE2E(unittest.TestCase):
             conn.request("GET", "/api/stream.mjpg?resolution=720p&focus_mode=off")
             resp = conn.getresponse()
             self.assertEqual(resp.status, 200)
-            self.assertIn("multipart/x-mixed-replace", resp.getheader("Content-Type", ""))
+            content_type = resp.getheader("Content-Type", "")
+            self.assertIn("multipart/x-mixed-replace", content_type)
+            marker = _parse_multipart_boundary(content_type)
 
-            # Read chunks until we receive at least 3 complete JPEG SOI markers
+            # Read chunks until we receive at least 3 multipart boundary parts
             buf = bytearray()
             frames_seen = 0
             deadline = time.monotonic() + 8.0
@@ -111,8 +207,15 @@ class TestConsoleHardwareE2E(unittest.TestCase):
                 if not chunk:
                     break
                 buf.extend(chunk)
-                frames_seen = buf.count(b"\xff\xd8")
-            self.assertGreaterEqual(frames_seen, 3, msg=f"Expected >=3 live JPEG frames, saw {frames_seen}")
+                frames_seen = buf.count(marker)
+            self.assertGreaterEqual(frames_seen, 3, msg=f"Expected >=3 live MJPEG parts, saw {frames_seen}")
+            # Parse multipart headers + exact Content-Length slice and decode pixels
+            live_frame = _extract_first_mjpeg_frame(bytes(buf), marker)
+            lw, lh, lmn, lmx, lmean, lstd = _decode_jpeg_stats(live_frame)
+            self.assertEqual((lw, lh), (1280, 720))
+            self.assertGreater(lmx, lmn, msg="Live MJPEG frame decoded to flat gray")
+            if lmean >= 10.0:
+                self.assertGreaterEqual(lstd, 1.0, msg=f"Live MJPEG frame has low variance std={lstd:.2f}")
         finally:
             if resp is not None:
                 resp.close()

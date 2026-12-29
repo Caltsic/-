@@ -22,7 +22,14 @@ from tspi_cam.config import (
     vblank_to_fps,
 )
 from tspi_cam.discovery import is_rkaiq_running
-from tspi_cam.encoder import _atomic_write, probe_mp4_info, record_hardware_video
+from tspi_cam.encoder import (
+    _allow_mpp_jpeg,
+    _atomic_write,
+    _encode_nv12_via_gi,
+    encode_nv12_frame,
+    probe_mp4_info,
+    record_hardware_video,
+)
 from tspi_cam.exceptions import EncoderError
 
 
@@ -217,6 +224,316 @@ class TestResolutionAndCropMath(unittest.TestCase):
             with mock.patch("tspi_cam.encoder.shutil.which", return_value="/usr/bin/gst-launch-1.0"):
                 with self.assertRaises(EncoderError):
                     record_hardware_video("/dev/video42 ! fakesink", Path(td) / "a.mp4", 640, 480, 15, 1.0)
+
+    def test_allow_mpp_jpeg_defaults_off_and_sub_pipeline_skips_mpp(self) -> None:
+        import os
+        from unittest import mock
+
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("TSPI_CAM_ALLOW_MPP_JPEG", None)
+            self.assertFalse(_allow_mpp_jpeg())
+
+            # Subprocess fallback MUST NOT invoke mppjpegenc even if installed, unless opted in;
+            # and rotated downscale must scale BEFORE videoflip to pre-rotation dimensions.
+            seen_pipelines: list[list[str]] = []
+
+            def fake_run(pipeline: list[str], timeout_sec: float) -> tuple[int, str, str]:
+                seen_pipelines.append(pipeline)
+                out_arg = [tok for tok in pipeline if tok.startswith("location=")][-1]
+                Path(out_arg.split("=", 1)[1]).write_bytes(b"\xff\xd8\xff\xd9")
+                return 0, "", ""
+
+            nv12 = bytes(32 * 16 * 3 // 2)
+            with (
+                mock.patch("tspi_cam.encoder._encode_nv12_via_gi", return_value=None),
+                mock.patch("tspi_cam.encoder.shutil.which", return_value="/usr/bin/gst-launch-1.0"),
+                mock.patch("tspi_cam.encoder._has_gst_element", return_value=True),
+                mock.patch("tspi_cam.encoder._run_gst_subprocess", side_effect=fake_run),
+            ):
+                out = encode_nv12_frame(
+                    nv12,
+                    32,
+                    16,
+                    32,
+                    output_format="jpeg",
+                    rotation=90,
+                    target_width=8,
+                    target_height=16,
+                )
+            self.assertEqual(out, b"\xff\xd8\xff\xd9")
+            self.assertEqual(len(seen_pipelines), 1)
+            pipe = seen_pipelines[0]
+            self.assertNotIn("mppjpegenc", pipe)
+            self.assertIn("jpegenc", pipe)
+            # Pre-rotation downscale: (target_height=16, target_width=8) before videoflip
+            self.assertIn("video/x-raw,width=16,height=8", pipe)
+            self.assertLess(pipe.index("videoscale"), pipe.index("videoflip"))
+
+        with mock.patch.dict(os.environ, {"TSPI_CAM_ALLOW_MPP_JPEG": "1"}):
+            self.assertTrue(_allow_mpp_jpeg())
+        with mock.patch.dict(os.environ, {"TSPI_CAM_ALLOW_MPP_JPEG": "0"}):
+            self.assertFalse(_allow_mpp_jpeg())
+
+    def test_encoder_target_validation_upscale_optin_and_quality_clamping(self) -> None:
+        import os
+        from unittest import mock
+
+        nv12 = bytes(32 * 16 * 3 // 2)
+        for bad_w, bad_h in ((640, None), (None, 480), (0, 16), (16, -8), (True, 16)):
+            with self.assertRaises(ValueError):
+                encode_nv12_frame(nv12, 32, 16, 32, target_width=bad_w, target_height=bad_h)  # type: ignore[arg-type]
+
+        seen: list[list[str]] = []
+
+        def fake_run(pipeline: list[str], timeout_sec: float) -> tuple[int, str, str]:
+            seen.append(pipeline)
+            out_arg = [tok for tok in pipeline if tok.startswith("location=")][-1]
+            Path(out_arg.split("=", 1)[1]).write_bytes(b"\xff\xd8\xff\xd9")
+            return 0, "", ""
+
+        with (
+            mock.patch.dict(os.environ, {"TSPI_CAM_ALLOW_MPP_JPEG": "0"}),
+            mock.patch("tspi_cam.encoder._encode_nv12_via_gi", return_value=None),
+            mock.patch("tspi_cam.encoder.shutil.which", return_value="/usr/bin/gst-launch-1.0"),
+            mock.patch("tspi_cam.encoder._has_gst_element", return_value=True),
+            mock.patch("tspi_cam.encoder._run_gst_subprocess", side_effect=fake_run),
+        ):
+            # Upscale with rotation=90: flip BEFORE videoscale using post-rotation dims (64x128); clamp quality
+            encode_nv12_frame(
+                nv12, 32, 16, 32, jpeg_quality=150, rotation=90, target_width=64, target_height=128
+            )
+            encode_nv12_frame(nv12, 32, 16, 32, jpeg_quality=0)
+
+        p_up = seen[0]
+        self.assertLess(p_up.index("videoflip"), p_up.index("videoscale"))
+        self.assertIn("video/x-raw,width=64,height=128", p_up)
+        self.assertIn("quality=100", p_up)
+        self.assertIn("quality=1", seen[1])
+
+        # Explicit opt-in uses mppjpegenc in subprocess fallback
+        seen.clear()
+        with (
+            mock.patch.dict(os.environ, {"TSPI_CAM_ALLOW_MPP_JPEG": "1"}),
+            mock.patch("tspi_cam.encoder._encode_nv12_via_gi", return_value=None),
+            mock.patch("tspi_cam.encoder.shutil.which", return_value="/usr/bin/gst-launch-1.0"),
+            mock.patch("tspi_cam.encoder._has_gst_element", return_value=True),
+            mock.patch("tspi_cam.encoder._run_gst_subprocess", side_effect=fake_run),
+        ):
+            encode_nv12_frame(nv12, 32, 16, 32, rotation=90, target_width=8, target_height=16)
+        self.assertIn("mppjpegenc", seen[0])
+        self.assertIn("rotation=90", seen[0])
+        self.assertIn("width=8", seen[0])
+        self.assertIn("height=16", seen[0])
+
+    def test_encode_nv12_via_gi_mocked_ordering_optin_and_missing_scale_fallback(self) -> None:
+        import os
+        from unittest import mock
+
+        class _FakeProp:
+            def __init__(self, name: str) -> None:
+                self.name = name
+
+        class _FakeElement:
+            def __init__(self, kind: str, name: str) -> None:
+                self.kind = kind
+                self.name = name
+                self.props: dict[str, object] = {}
+
+            def set_property(self, k: str, v: object) -> None:
+                self.props[k] = v
+
+            def list_properties(self) -> list[_FakeProp]:
+                return [_FakeProp(n) for n in ("q-factor", "rotation", "width", "height")]
+
+            def link(self, _other: object) -> bool:
+                return True
+
+            def emit(self, sig: str, *_args: object) -> object:
+                if sig == "push-buffer":
+                    return "OK"
+                if sig == "try-pull-sample":
+                    return _FakeSample()
+                return None
+
+        class _FakeInfo:
+            data = b"\xff\xd8GI\xff\xd9"
+
+        class _FakeBuf:
+            def map(self, _flags: object) -> tuple[bool, _FakeInfo]:
+                return True, _FakeInfo()
+
+            def unmap(self, _info: object) -> None:
+                pass
+
+        class _FakeSample:
+            def get_buffer(self) -> _FakeBuf:
+                return _FakeBuf()
+
+        def make_fake_gst(missing_kinds: set[str] | None = None):
+            missing = missing_kinds or set()
+            recorded_chains: list[list[_FakeElement]] = []
+
+            class _FakePipeline:
+                def __init__(self) -> None:
+                    self.elems: list[_FakeElement] = []
+                    recorded_chains.append(self.elems)
+
+                def add(self, el: _FakeElement) -> None:
+                    self.elems.append(el)
+
+                def set_state(self, _st: object) -> str:
+                    return "SUCCESS"
+
+            class _FakeGst:
+                SECOND = 1_000_000_000
+
+                class Format:
+                    TIME = "TIME"
+
+                class State:
+                    PLAYING = "PLAYING"
+                    NULL = "NULL"
+
+                class StateChangeReturn:
+                    FAILURE = "FAILURE"
+
+                class FlowReturn:
+                    OK = "OK"
+
+                class MapFlags:
+                    READ = 1
+
+                class Pipeline:
+                    @staticmethod
+                    def new(_name: str) -> _FakePipeline:
+                        return _FakePipeline()
+
+                class ElementFactory:
+                    @staticmethod
+                    def make(kind: str, name: str) -> _FakeElement | None:
+                        if kind in missing:
+                            return None
+                        return _FakeElement(kind, name)
+
+                class Caps:
+                    @staticmethod
+                    def from_string(s: str) -> str:
+                        return s
+
+                class Buffer:
+                    @staticmethod
+                    def new_wrapped(b: bytes) -> bytes:
+                        return b
+
+            return _FakeGst, recorded_chains
+
+        nv12 = bytes(32 * 16 * 3 // 2)
+
+        # 1) Default opts out of mppjpegenc; downscale rot=270 puts videoscale(pre_w=16,pre_h=8) before videoflip
+        gst1, chains1 = make_fake_gst()
+        with (
+            mock.patch.dict(os.environ, {"TSPI_CAM_ALLOW_MPP_JPEG": ""}),
+            mock.patch("tspi_cam.encoder._get_gi_gst", return_value=gst1),
+            mock.patch("tspi_cam.encoder._has_gst_element", return_value=True),
+        ):
+            out = _encode_nv12_via_gi(nv12, 32, 16, "jpeg", 88, 270, target_width=8, target_height=16)
+        self.assertEqual(out, b"\xff\xd8GI\xff\xd9")
+        kinds1 = [e.kind for e in chains1[0]]
+        self.assertNotIn("mppjpegenc", kinds1)
+        self.assertLess(kinds1.index("videoscale"), kinds1.index("videoflip"))
+        scaps1 = next(e for e in chains1[0] if e.kind == "capsfilter")
+        self.assertEqual(scaps1.props["caps"], "video/x-raw,width=16,height=8")
+
+        # 2) Upscale rot=90 puts videoflip BEFORE videoscale(64x128)
+        gst2, chains2 = make_fake_gst()
+        with (
+            mock.patch.dict(os.environ, {"TSPI_CAM_ALLOW_MPP_JPEG": ""}),
+            mock.patch("tspi_cam.encoder._get_gi_gst", return_value=gst2),
+        ):
+            out2 = _encode_nv12_via_gi(nv12, 32, 16, "jpeg", 88, 90, target_width=64, target_height=128)
+        self.assertEqual(out2, b"\xff\xd8GI\xff\xd9")
+        kinds2 = [e.kind for e in chains2[0]]
+        self.assertLess(kinds2.index("videoflip"), kinds2.index("videoscale"))
+        scaps2 = next(e for e in chains2[0] if e.kind == "capsfilter")
+        self.assertEqual(scaps2.props["caps"], "video/x-raw,width=64,height=128")
+
+        # 3) Missing videoscale MUST NOT silently return unscaled JPEG (must return None to fall back)
+        gst3, _ = make_fake_gst(missing_kinds={"videoscale"})
+        with (
+            mock.patch.dict(os.environ, {"TSPI_CAM_ALLOW_MPP_JPEG": ""}),
+            mock.patch("tspi_cam.encoder._get_gi_gst", return_value=gst3),
+        ):
+            self.assertIsNone(_encode_nv12_via_gi(nv12, 32, 16, "jpeg", 88, 0, target_width=16, target_height=8))
+
+        # 4) Explicit opt-in selects mppjpegenc first
+        gst4, chains4 = make_fake_gst()
+        with (
+            mock.patch.dict(os.environ, {"TSPI_CAM_ALLOW_MPP_JPEG": "1"}),
+            mock.patch("tspi_cam.encoder._get_gi_gst", return_value=gst4),
+            mock.patch("tspi_cam.encoder._has_gst_element", return_value=True),
+        ):
+            out4 = _encode_nv12_via_gi(nv12, 32, 16, "jpeg", 85, 0)
+        self.assertEqual(out4, b"\xff\xd8GI\xff\xd9")
+        self.assertIn("mppjpegenc", [e.kind for e in chains4[0]])
+
+    def test_inline_preview_quality_ladder_and_zero_cap(self) -> None:
+        from unittest import mock
+
+        from tspi_cam.camera import IMX415Camera
+        from tspi_cam.v4l2_native import RawFrame
+
+        class _FakeTopo:
+            sensor_i2c_id = "5-0037"
+            vcm_addr = None
+
+        class _FakeStream:
+            is_open = True
+
+        def _run_snap(width: int, height: int, qual: int, max_inline: int, preview_sizes: dict[int, int]):
+            cam = IMX415Camera(CameraConfig(width=width, height=height, jpeg_quality=qual, focus=FocusConfig(mode="off")))
+            cam._stream = _FakeStream()  # type: ignore[assignment]
+            cam.topology = _FakeTopo()  # type: ignore[assignment]
+            frame = RawFrame(bytes(width * height * 3 // 2), width, height, width, 1, 1.0)
+            tried_q: list[int] = []
+
+            def fake_preview(_fr, rotation=0, max_width=1280, quality=78):
+                tried_q.append(quality)
+                return b"x" * preview_sizes[quality]
+
+            with (
+                mock.patch.object(cam, "_ensure_stream_config"),
+                mock.patch.object(cam, "_ensure_subdev_settings"),
+                mock.patch.object(cam, "_warmup_ae", return_value=(1, frame)),
+                mock.patch("tspi_cam.camera.evaluate_luma_metrics", return_value=(100.0, 500.0)),
+                mock.patch("tspi_cam.camera.encode_nv12_frame", return_value=b"F" * 300_000),
+                mock.patch.object(IMX415Camera, "_encode_inline_preview", side_effect=fake_preview),
+                mock.patch("tspi_cam.camera.read_sensor_runtime_status", return_value="active"),
+            ):
+                res = cam.snap(include_base64=True, max_inline_bytes=max_inline, inline_max_width=1280)
+            return res, tried_q
+
+        # 1) max_inline_bytes <= 0 skips preview encoding completely
+        r0, q0 = _run_snap(3840, 2160, 90, 0, {78: 10, 60: 10, 45: 10})
+        self.assertEqual(q0, [])
+        self.assertEqual(r0.inline_image_mode, "omitted_too_large")
+        self.assertIsNone(r0.base64_data)
+
+        # 2) Quality ladder steps from 78 -> 60 when 78 exceeds cap
+        r1, q1 = _run_snap(3840, 2160, 90, 150_000, {78: 165_000, 60: 110_000, 45: 70_000})
+        self.assertEqual(q1, [78, 60])
+        self.assertEqual(r1.inline_image_mode, "preview_downscaled")
+        self.assertEqual(r1.inline_image_bytes, 110_000)
+
+        # 3) Same-dimension JPEG skips q >= qual (78 skipped when qual=75)
+        r2, q2 = _run_snap(1280, 720, 75, 150_000, {78: 250_000, 60: 140_000, 45: 90_000})
+        self.assertEqual(q2, [60])
+        self.assertEqual(r2.inline_image_mode, "preview_downscaled")
+
+        # 4) All candidates too large -> omitted_too_large
+        r3, q3 = _run_snap(3840, 2160, 90, 50_000, {78: 160_000, 60: 110_000, 45: 80_000})
+        self.assertEqual(q3, [78, 60, 45])
+        self.assertEqual(r3.inline_image_mode, "omitted_too_large")
+        self.assertIsNone(r3.base64_data)
 
 
 if __name__ == "__main__":

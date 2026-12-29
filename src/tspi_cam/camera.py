@@ -425,8 +425,8 @@ class IMX415Camera:
     ) -> tuple[int, int] | None:
         """Compute post-rotation aspect-preserving preview dimensions aligned to ISP_STEP.
 
-        Both `mppjpegenc` and `videoflip -> videoscale` apply `width`/`height` in
-        post-rotation coordinates, so 3840x2160 rotated 90 deg scales to 720x1280.
+        The encoder applies `target_width`/`target_height` in post-rotation coordinates,
+        so 3840x2160 rotated 90 deg scales to 720x1280.
         Returns None when the post-rotation frame already fits within `max_edge`.
         """
         eff_max = max(320, int(max_edge))
@@ -447,7 +447,7 @@ class IMX415Camera:
         max_width: int = 1280,
         quality: int = 78,
     ) -> bytes:
-        """Generate a hardware-downscaled JPEG preview from the live NV12 frame for LLM agents."""
+        """Generate a downscaled JPEG preview from the live NV12 frame for LLM agents."""
         dims = IMX415Camera.compute_preview_dimensions(
             frame.width, frame.height, rotation=rotation, max_edge=max_width
         )
@@ -550,17 +550,33 @@ class IMX415Camera:
             inline_mode: str | None = None
             inline_mime: str | None = None
             if include_base64:
-                if max_inline_bytes is None or len(encoded) <= max_inline_bytes:
+                if max_inline_bytes is not None and max_inline_bytes <= 0:
+                    inline_bytes = None
+                    inline_mode = "omitted_too_large"
+                    inline_mime = None
+                elif max_inline_bytes is None or len(encoded) <= max_inline_bytes:
                     inline_bytes = encoded
                     inline_mode = "full"
                     inline_mime = "image/png" if fmt == "png" else "image/jpeg"
                 else:
-                    # Generate a context-safe hardware-downscaled JPEG preview for multimodal agents
-                    preview = self._encode_inline_preview(
-                        frame, rotation=rot, max_width=inline_max_width, quality=78
+                    # Generate a context-safe downscaled JPEG preview for multimodal agents;
+                    # step quality down if a high-detail scene slightly exceeds max_inline_bytes.
+                    preview_dims = self.compute_preview_dimensions(
+                        frame.width, frame.height, rotation=rot, max_edge=inline_max_width
                     )
-                    if len(preview) <= max_inline_bytes:
-                        inline_bytes = preview
+                    qualities: tuple[int, ...] = (78, 60, 45)
+                    if preview_dims is None and fmt in ("jpeg", "jpg"):
+                        qualities = tuple(q for q in qualities if q < qual)
+                    preview_fit: bytes | None = None
+                    for q in qualities:
+                        candidate = self._encode_inline_preview(
+                            frame, rotation=rot, max_width=inline_max_width, quality=q
+                        )
+                        if len(candidate) <= max_inline_bytes:
+                            preview_fit = candidate
+                            break
+                    if preview_fit is not None:
+                        inline_bytes = preview_fit
                         inline_mode = "preview_downscaled"
                         inline_mime = "image/jpeg"
                     else:

@@ -48,7 +48,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "Wake the IMX415 camera on demand, optionally run autofocus and hardware ISP digital zoom, "
             "capture a JPEG/PNG photo saved at full resolution to output_path, and immediately power down "
             "the sensor and VCM coil to zero idle power (unless keep_warm=true while daemon is active). "
-            "Large captures (e.g. 4K or PNG > max_inline_bytes) automatically send a crisp hardware-downscaled "
+            "Large captures (e.g. 4K or PNG > max_inline_bytes) automatically send a crisp downscaled "
             "JPEG preview inline so agent context windows are never overwhelmed."
         ),
         "inputSchema": {

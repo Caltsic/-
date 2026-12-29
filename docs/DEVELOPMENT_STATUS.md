@@ -116,5 +116,19 @@
 
 ---
 
-## 五、后续协同开发约定（参见 `AGENTS.md`）
+## 五、PR #3 实测问题定位与修复记录（RK3576 `mppjpegenc` 灰图 & 日光下大镜组回程稳态）
+
+1. **RK3576 `mppjpegenc` 熵流损坏导致拍图/实时画面纯灰屏（P0）**：
+   - **现象**：通过可选 Web 控制台实拍与实时 MJPEG 预览均显示纯灰画面（文件头 `FFD8..FFDA` 正常，但浏览器渲染为纯灰）。
+   - **真机实测定位**：确认原始 IMX415 NV12 帧画质完全正常（`min=2, max=255, mean=108.5, std=63.88`），但 RK3576 Debian 12 预装 `gst-rockchip` 的 `mppjpegenc` 在所有测试配置（`gi` 进程内、`gst-launch-1.0`、`zero-copy-pkt=false`、`NV12`/`I420`、`rawvideoparse`/`jpegparse`）下输出的 JPEG 熵编码数据均无法通过 `jpegdec` 解码；而硬件 H.264 录像（`mpph264enc`）经真实解码验证完全正常（`std=69.57`）。
+   - **修复**：`src/tspi_cam/encoder.py` 默认改用进程内 PyGObject `videoconvert ! jpegenc`（720p ~33ms / 1080p ~68ms / 4K ~128ms，像素精确还原 `std=63.94`，且不触发 `librga` stdout 横幅；仅在显式设置 `TSPI_CAM_ALLOW_MPP_JPEG=1` 时才尝试 `mppjpegenc`）。对带旋转的缩小预览优化为先缩放到旋转前尺寸再 `videoflip`，4K 旋转预览耗时由 144ms 降至 **~40ms**；并在 `camera.py` 为内联预览增加质量阶梯回退（`78 -> 60 -> 45`）以适配高细节日光画面。
+2. **日光高对比度场景下 8MP 无畸变重镜组向下回程机械阻尼（P0）**：
+   - **真机实测定位**：对 `DW9714`（`i2c-5 @ 0x0c`）全范围 `slew_code`（`0x00..0x0F` 及 `PD=1` 复位）实测表明，无论是否开启 DAC 斜率控制，8MP 105° 无畸变重玻璃镜组在从大 DAC 位置向无穷远 `pos=0` 回程时，在弱复位弹簧力下均呈机械粘滞指数回落（`tau ≈ 250ms`）。原 CDAF 因 `idx >= 2` 在 `pos=0` 为峰值时仍多扫至 `450`，且锁焦后仅做单次 50ms 重试，导致锁焦帧尚未完全回到峰值即采样。
+   - **修复**：`src/tspi_cam/autofocus.py` 针对向上（音圈主动驱动、快）与向下（仅靠弹簧回程、粘滞阻尼）实现非对称稳定策略：粗搜早停门槛调整为 `idx >= 1`；大跨度向下回程（如热态 `macro 860 -> 0`）增加按距离缩放的等待及固定锚点帧稳态检测，防止 `evaluated[0]` 被未到位模糊帧污染；Stage 2 精搜改为严格单向向上扫描消除回程滞后反转；最终锁焦引入基于亮度归一化 `_norm_score` 与非棘轮 `plateau_ref` 的有界收敛监控（目标 `>= 90%` 峰值、最长 550ms / 16 帧、平台期早退），实测冷态 AF ~1.0–1.1s、热态 `macro 860 -> AF` 清晰度由 388 恢复至 534（达冷态 94%）。
+3. **端到端真实像素解码与方差断言**：
+   - 在 `tests/test_hardware_e2e.py` 与 `console/tests/test_console_hardware_e2e.py` 新增基于 GStreamer `jpegdec` / `pngdec` / `decodebin` 的真实解码、尺寸及灰度动态范围/标准差校验，彻底杜绝“文件头合法但图像数据损坏或纯灰”的漏检。
+
+---
+
+## 六、后续协同开发约定（参见 `AGENTS.md`）
 - 本归档完成后，后续一切非微小改动均严格走 **独立分支 → GitHub PR → 拉起全新独立 Gemini 4 Neon 线程审阅 → 迭代修复并真机回归 → 审阅线程认可并合并关闭 PR** 的完整闭环。

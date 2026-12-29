@@ -17,7 +17,7 @@
    - **硬件无损数码变焦与 ROI 裁剪**：通过 RKISP `VIDIOC_S_SELECTION(crop)` 在硬件级支持 `1.0x–8.0x` 缩放、任意中心点 `--center cx,cy` 或归一化区域 `--roi x,y,w,h`（1080p 输出时 `<= 2.0x` 为真 4K 无损裁剪）。
    - **自动对焦（CDAF）与手动对焦**：在连续流上直接驱动 `i2c-5 0x0c` 音圈马达做粗搜 + 精搜两段式爬山自动对焦（支持自定义对焦 ROI），也支持手动 DAC 位置（`0..1023`）或距离预设（`infinity` / `far` / `mid` / `near` / `macro`）。
    - **帧率 / 曝光 / 增益 / 镜像 / 旋转**：支持 `1–30 fps`、`--exposure`、`--gain`、`--hflip`、`--vflip`、`--rotation 0|90|180|270`。
-   - **硬件编解码加速**：进程内 PyGObject GStreamer + Rockchip MPP 硬件 JPEG（`mppjpegenc`，支持 `q-factor` / 硬件旋转 / 硬件缩放，1080p ~20-50ms，零临时文件与子进程开销，并自动屏蔽 `librga` stdout 横幅）及安全原子化硬件 H.264 / H.265 MP4 录像（`mpph264enc` / `mpph265enc`），零第三方 Python 依赖。
+   - **高效图像编码与 MPP 硬件录像**：进程内 PyGObject GStreamer 图像编码（默认 `videoconvert ! jpegenc`，720p ~33ms / 1080p ~68ms / 4K ~128ms，旋转缩略图先缩放后旋转 ~40ms，零临时文件与子进程开销，并规避 RK3576 Debian 12 上 `mppjpegenc` 熵流损坏导致的灰屏问题；自动屏蔽 `librga` stdout 横幅）及安全原子化 Rockchip MPP 硬件 H.264 / H.265 MP4 录像（`mpph264enc` / `mpph265enc`），零第三方 Python 依赖。
 3. **双运行模式**
    - **按需单次模式（默认）**：每次调用自动“唤醒 → AE 收敛 → 自动对焦 → 拍照 → 立即休眠断电”。
    - **热待机守护模式（`tspi-cam daemon --idle-timeout 15`）**：多轮连续视觉调用时保持管线热启动（后续拍照 < 150 ms），空闲超过阈值（或手动 `tspi-cam off`）自动彻底休眠。
