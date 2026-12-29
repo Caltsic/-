@@ -134,6 +134,25 @@ def _allow_mpp_jpeg() -> bool:
     return os.environ.get("TSPI_CAM_ALLOW_MPP_JPEG", "").strip().lower() in ("1", "true", "yes")
 
 
+def _validate_target_size(
+    target_width: int | None,
+    target_height: int | None,
+) -> tuple[int, int] | None:
+    """Validate optional post-rotation target resize dimensions."""
+    if target_width is None and target_height is None:
+        return None
+    if target_width is None or target_height is None:
+        raise ValueError("target_width and target_height must both be provided together.")
+    if isinstance(target_width, bool) or isinstance(target_height, bool):
+        raise ValueError(
+            f"target_width and target_height must be positive integers, got ({target_width!r}, {target_height!r})."
+        )
+    tw, th = int(target_width), int(target_height)
+    if tw <= 0 or th <= 0:
+        raise ValueError(f"target_width and target_height must be > 0, got ({tw}, {th}).")
+    return tw, th
+
+
 @functools.lru_cache(maxsize=32)
 def _has_gst_element(name: str) -> bool:
     Gst = _get_gi_gst()
@@ -220,6 +239,7 @@ def _encode_nv12_via_gi(
     target_height: int | None = None,
 ) -> bytes | None:
     """In-process PyGObject GStreamer fast path (zero temp files, zero fork latency)."""
+    target_dims = _validate_target_size(target_width, target_height)
     Gst = _get_gi_gst()
     if Gst is None:
         return None
@@ -273,46 +293,55 @@ def _encode_nv12_via_gi(
                             if vf is not None:
                                 vf.set_property("method", flip_method)
                                 chain.append(vf)
-                        if target_width and target_height and "width" in props and "height" in props:
-                            enc.set_property("width", int(target_width))
-                            enc.set_property("height", int(target_height))
+                        if target_dims is not None:
+                            if "width" in props and "height" in props:
+                                enc.set_property("width", target_dims[0])
+                                enc.set_property("height", target_dims[1])
+                            else:
+                                last_err = "mppjpegenc lacks width/height resize properties"
+                                continue
                         chain.append(enc)
                     elif enc_kind == "jpegenc":
-                        tw = int(target_width) if (target_width and target_height) else 0
-                        th = int(target_height) if (target_width and target_height) else 0
+                        tw, th = target_dims if target_dims is not None else (0, 0)
                         scale_before_flip = bool(tw and th and (tw * th <= width * height))
                         if scale_before_flip:
                             pre_w, pre_h = (th, tw) if rotation in (90, 270) else (tw, th)
                             vs = Gst.ElementFactory.make("videoscale", "scale")
                             cf = Gst.ElementFactory.make("capsfilter", "scaps")
-                            if vs is not None and cf is not None:
-                                cf.set_property(
-                                    "caps",
-                                    Gst.Caps.from_string(
-                                        f"video/x-raw,width={pre_w},height={pre_h}"
-                                    ),
-                                )
-                                chain.extend([vs, cf])
+                            if vs is None or cf is None:
+                                last_err = "Failed to create videoscale/capsfilter for jpegenc downscale"
+                                continue
+                            cf.set_property(
+                                "caps",
+                                Gst.Caps.from_string(
+                                    f"video/x-raw,width={pre_w},height={pre_h}"
+                                ),
+                            )
+                            chain.extend([vs, cf])
                         if flip_method:
                             vf = Gst.ElementFactory.make("videoflip", "flip")
                             if vf is None:
+                                last_err = "Failed to create videoflip for jpegenc"
                                 continue
                             vf.set_property("method", flip_method)
                             chain.append(vf)
                         if tw and th and not scale_before_flip:
                             vs = Gst.ElementFactory.make("videoscale", "scale")
                             cf = Gst.ElementFactory.make("capsfilter", "scaps")
-                            if vs is not None and cf is not None:
-                                cf.set_property(
-                                    "caps",
-                                    Gst.Caps.from_string(
-                                        f"video/x-raw,width={tw},height={th}"
-                                    ),
-                                )
-                                chain.extend([vs, cf])
+                            if vs is None or cf is None:
+                                last_err = "Failed to create videoscale/capsfilter for jpegenc upscale"
+                                continue
+                            cf.set_property(
+                                "caps",
+                                Gst.Caps.from_string(
+                                    f"video/x-raw,width={tw},height={th}"
+                                ),
+                            )
+                            chain.extend([vs, cf])
                         vc = Gst.ElementFactory.make("videoconvert", "vc")
                         enc = Gst.ElementFactory.make("jpegenc", "enc")
                         if vc is None or enc is None:
+                            last_err = "Failed to create videoconvert/jpegenc"
                             continue
                         enc.set_property("quality", max(1, min(100, int(jpeg_quality))))
                         chain.extend([vc, enc])
@@ -398,6 +427,7 @@ def encode_nv12_frame(
     to `output_path` and returns bytes.
     """
     fmt = "jpeg" if output_format == "jpg" else output_format
+    target_dims = _validate_target_size(target_width, target_height)
     packed = _repack_nv12(nv12_data, width, height, bytesperline)
 
     if fmt == "nv12":
@@ -428,6 +458,7 @@ def encode_nv12_frame(
 
         flip_method = _rotation_to_videoflip(rotation)
         qfactor = max(1, min(99, int(jpeg_quality)))
+        q_sw = max(1, min(100, int(jpeg_quality)))
 
         with _safe_gst_tmpdir("tspi_cam_enc_") as tmpdir:
             raw_in = Path(tmpdir) / "frame.nv12"
@@ -451,12 +482,11 @@ def encode_nv12_frame(
                     mpp_args = ["!", "mppjpegenc", f"q-factor={qfactor}"]
                     if rotation:
                         mpp_args.append(f"rotation={int(rotation)}")
-                    if target_width and target_height:
-                        mpp_args.extend([f"width={int(target_width)}", f"height={int(target_height)}"])
+                    if target_dims is not None:
+                        mpp_args.extend([f"width={target_dims[0]}", f"height={target_dims[1]}"])
                     pipe += mpp_args
                 else:
-                    tw = int(target_width) if (fmt == "jpeg" and target_width and target_height) else 0
-                    th = int(target_height) if (fmt == "jpeg" and target_width and target_height) else 0
+                    tw, th = target_dims if (fmt == "jpeg" and target_dims is not None) else (0, 0)
                     scale_before_flip = bool(tw and th and (tw * th <= width * height))
                     if scale_before_flip:
                         pre_w, pre_h = (th, tw) if rotation in (90, 270) else (tw, th)
@@ -476,7 +506,7 @@ def encode_nv12_frame(
                                 "!",
                                 f"video/x-raw,width={tw},height={th}",
                             ]
-                        pipe += ["!", "videoconvert", "!", "jpegenc", f"quality={jpeg_quality}"]
+                        pipe += ["!", "videoconvert", "!", "jpegenc", f"quality={q_sw}"]
                     else:
                         pipe += ["!", "videoconvert", "!", "pngenc"]
                 pipe += ["!", "filesink", f"location={enc_out}"]

@@ -218,6 +218,33 @@ class TestHardwareE2E(unittest.TestCase):
             pos, moving = _read_vcm_hw_state()
             self.assertEqual((pos, moving), (0, False))
 
+            # Warm macro (860) -> AF must settle downward spring return without poisoning pos=0.
+            # Full-stroke 860->0 spring return physically adds ~750ms before Stage 1 can sample cleanly.
+            with IMX415Camera(
+                CameraConfig(width=1920, height=1080, focus=FocusConfig(mode="manual", position="macro"))
+            ) as cam:
+                cam.set_focus("macro")
+                warm_af = cam.autofocus()
+                self.assertLessEqual(warm_af.elapsed_ms, 2300.0, msg=f"Warm macro->AF too slow: {warm_af}")
+                warm_peak = warm_af.peak_sharpness or warm_af.sharpness
+                warm_ratio = 0.85 if warm_af.luma_mean >= 20.0 else 0.70
+                if warm_peak > 20.0:
+                    self.assertGreaterEqual(
+                        warm_af.sharpness,
+                        warm_peak * warm_ratio,
+                        msg=f"Warm macro->AF sharpness {warm_af.sharpness} < {warm_ratio*100:.0f}% of peak {warm_peak}: {warm_af}",
+                    )
+                # Ensure warm AF reached comparable sharpness to cold AF on the same static scene
+                if r1.sharpness > 50.0 and r1.luma_mean >= 20.0:
+                    self.assertGreaterEqual(
+                        warm_af.sharpness,
+                        r1.sharpness * 0.80,
+                        msg=f"Warm macro->AF degraded vs cold AF ({warm_af.sharpness} vs {r1.sharpness}): {warm_af}",
+                    )
+            time.sleep(0.08)
+            self.assertEqual(read_sensor_runtime_status("5-0037"), "suspended")
+            self.assertEqual(_read_vcm_hw_state(), (0, False))
+
             p_4k = Path(td) / "full_4k.jpg"
             r2 = IMX415Camera.quick_capture(
                 p_4k,

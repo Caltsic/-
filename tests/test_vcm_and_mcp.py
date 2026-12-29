@@ -272,6 +272,183 @@ class TestVCMAndAutofocus(unittest.TestCase):
         self.assertLess(grabs, 20)
         self.assertEqual(res.position, 0)
 
+    def test_cdaf_non_ratcheting_plateau_does_not_abort_slow_viscous_climb(self) -> None:
+        tr = FakeI2CTransport()
+        vcm = DW9714VCM(transport=tr, wake_delay_ms=0).open()
+        w, h = 160, 120
+        uv = bytes([128] * (w * h // 2))
+        seq = 0
+        in_lock = False
+        lock_step = 0
+
+        def make_frame(amp: float) -> RawFrame:
+            nonlocal seq
+            seq += 1
+            a = max(0, min(110, int(round(amp))))
+            hi, lo = 128 + a, 128 - a
+            y = bytearray(w * h)
+            for r in range(h):
+                for c in range(w):
+                    y[r * w + c] = hi if ((c // 2 + r // 2) % 2 == 0) else lo
+            return RawFrame(bytes(y) + uv, w, h, w, seq, 0.0)
+
+        # Peak at pos=0 (amp=100 -> sharp ~40000). During final lock-on, simulate slow
+        # viscous climb of ~+1.2% sharpness per frame (<1.5% single-frame threshold) over 10 frames.
+        lock_amps = [89.0, 89.5, 90.0, 90.5, 91.1, 91.7, 92.3, 93.0, 93.8, 95.2]
+
+        def grab_slow_climb() -> RawFrame:
+            nonlocal in_lock, lock_step
+            if vcm.position == 0 and seq >= 4:
+                in_lock = True
+            if in_lock:
+                amp = lock_amps[min(lock_step, len(lock_amps) - 1)]
+                lock_step += 1
+                return make_frame(amp)
+            if vcm.position == 0:
+                return make_frame(100.0)
+            return make_frame(max(10.0, 100.0 - vcm.position * 0.25))
+
+        fcfg = FocusConfig(
+            min_pos=0, max_pos=300, coarse_step=150, fine_step=150, settle_ms=0, settle_frames=1
+        )
+        res = run_cdaf_autofocus(vcm, grab_slow_climb, fcfg, flush_stale=lambda: 0)
+        vcm.close()
+        self.assertEqual(res.position, 0)
+        self.assertIsNotNone(res.peak_sharpness)
+        # Non-ratcheting plateau_ref must allow steady ~1.2%/frame climb to reach >= 90% of peak
+        self.assertGreaterEqual(res.sharpness, (res.peak_sharpness or 0.0) * 0.90)
+
+    def test_cdaf_lock_convergence_uses_luma_normalized_score(self) -> None:
+        w, h = 160, 120
+        uv = bytes([128] * (w * h // 2))
+
+        def make_luma_frame(mean_luma: float, contrast_ratio: float, seq_id: int) -> RawFrame:
+            amp = max(1, min(int(mean_luma) - 5, int(round(mean_luma * contrast_ratio))))
+            hi = min(255, int(round(mean_luma + amp)))
+            lo = max(0, int(round(mean_luma - amp)))
+            y = bytearray(w * h)
+            for r in range(h):
+                for c in range(w):
+                    y[r * w + c] = hi if ((c // 2 + r // 2) % 2 == 0) else lo
+            return RawFrame(bytes(y) + uv, w, h, w, seq_id, 0.0)
+
+        # Case A: AE dims luma -10% (120 -> 108) while focus is ALREADY perfectly settled (same contrast ratio).
+        # Raw Tenengrad drops ~19%, yet _norm_score is unchanged -> MUST NOT spin lock-on convergence retries!
+        tr_a = FakeI2CTransport()
+        vcm_a = DW9714VCM(transport=tr_a, wake_delay_ms=0).open()
+        grabs_a = 0
+
+        def grab_ae_dim() -> RawFrame:
+            nonlocal grabs_a
+            grabs_a += 1
+            if vcm_a.position == 0 and grabs_a > 1:
+                return make_luma_frame(108.0, 0.50, grabs_a)
+            ratio = 0.50 if vcm_a.position == 0 else 0.15
+            return make_luma_frame(120.0, ratio, grabs_a)
+
+        fcfg = FocusConfig(
+            min_pos=0, max_pos=300, coarse_step=150, fine_step=150, settle_ms=0, settle_frames=1
+        )
+        res_a = run_cdaf_autofocus(
+            vcm_a, grab_ae_dim, fcfg, discard_frame=lambda: (0, 0.0), flush_stale=lambda: 0
+        )
+        vcm_a.close()
+        # 3 coarse frames (0, 150, 300) + 1 final lock-on frame = 4 scored grabs (0 convergence retries!)
+        self.assertEqual(grabs_a, 4)
+        self.assertEqual(res_a.position, 0)
+
+        # Case B: AE brightens luma +15% (100 -> 115) while lens is STILL out of focus (contrast 0.44 vs 0.50 ->
+        # raw sharp ~ (115*0.44)^2 = 2560 > 0.90*(100*0.50)^2 = 2250, yet _norm_score is 0.44^2/0.50^2 = 0.77 < 0.90).
+        # Normalized convergence MUST keep waiting until contrast returns to 0.50!
+        tr_b = FakeI2CTransport()
+        vcm_b = DW9714VCM(transport=tr_b, wake_delay_ms=0).open()
+        grabs_b = 0
+        lock_reads = 0
+
+        def grab_ae_bright() -> RawFrame:
+            nonlocal grabs_b, lock_reads
+            grabs_b += 1
+            if vcm_b.position == 0 and grabs_b > 1:
+                lock_reads += 1
+                ratio = 0.44 if lock_reads == 1 else 0.50
+                return make_luma_frame(115.0, ratio, grabs_b)
+            ratio = 0.50 if vcm_b.position == 0 else 0.15
+            return make_luma_frame(100.0, ratio, grabs_b)
+
+        res_b = run_cdaf_autofocus(
+            vcm_b, grab_ae_bright, fcfg, discard_frame=lambda: (0, 0.0), flush_stale=lambda: 0
+        )
+        vcm_b.close()
+        self.assertGreaterEqual(lock_reads, 2)
+        self.assertEqual(res_b.position, 0)
+
+    def test_cdaf_warm_macro_to_infinity_settles_and_sweeps_stage2_upward(self) -> None:
+        tr = FakeI2CTransport()
+        vcm = DW9714VCM(transport=tr, wake_delay_ms=0).open()
+        # Start warm at macro 860 (simulating prior set_focus("macro"))
+        vcm.move(860)
+        effective_pos = 860.0
+        w, h = 160, 120
+        uv = bytes([128] * (w * h // 2))
+        seq = 0
+        move_history: list[int] = []
+        orig_move = vcm.move
+
+        def tracked_move(pos: int, *args, **kwargs) -> int:
+            move_history.append(pos)
+            return orig_move(pos, *args, **kwargs)
+
+        vcm.move = tracked_move  # type: ignore[method-assign]
+
+        def step_physics() -> float:
+            nonlocal effective_pos
+            # Asymmetric physics: upward moves fast (0.85), downward spring return creeps (0.38)
+            rate = 0.85 if vcm.position >= effective_pos else 0.38
+            effective_pos += (vcm.position - effective_pos) * rate
+            return effective_pos
+
+        def grab_warm() -> RawFrame:
+            nonlocal seq
+            seq += 1
+            eff = step_physics()
+            amp = int(round(90.0 * math.exp(-(eff * eff) / (2.0 * 140.0 * 140.0))))
+            hi, lo = 128 + amp, 128 - amp
+            y = bytearray(w * h)
+            for r in range(h):
+                for c in range(w):
+                    y[r * w + c] = hi if ((c // 2 + r // 2) % 2 == 0) else lo
+            return RawFrame(bytes(y) + uv, w, h, w, seq, 0.0)
+
+        def discard_warm() -> tuple[int, float]:
+            nonlocal seq
+            seq += 1
+            step_physics()
+            return seq, 0.0
+
+        fcfg = FocusConfig(
+            min_pos=0,
+            max_pos=900,
+            coarse_step=150,
+            fine_step=30,
+            settle_ms=0,
+            settle_frames=1,
+            early_stop_drops=2,
+        )
+        res = run_cdaf_autofocus(
+            vcm, grab_warm, fcfg, discard_frame=discard_warm, flush_stale=lambda: 0
+        )
+        vcm.close()
+
+        # Must accurately lock at pos=0 (NOT poisoned at 126 -> wrong pos=30!)
+        self.assertEqual(res.position, 0)
+        self.assertIsNotNone(res.peak_sharpness)
+        self.assertGreaterEqual(res.sharpness, (res.peak_sharpness or 0.0) * 0.90)
+        # Stage 1 stopped at 300 (never dragged to 600), and Stage 2 fine steps moved strictly upward
+        self.assertLessEqual(max(pt["pos"] for pt in res.sweep_curve), 300)
+        fine_moves = [p for p in move_history if 0 < p < 150]
+        self.assertTrue(len(fine_moves) >= 1)
+        self.assertEqual(fine_moves, sorted(fine_moves))
+
 
 class TestV4L2ErrorSafety(unittest.TestCase):
     def test_read_frame_does_not_mask_primary_exception_when_qbuf_fails(self) -> None:

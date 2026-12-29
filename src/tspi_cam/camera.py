@@ -550,15 +550,25 @@ class IMX415Camera:
             inline_mode: str | None = None
             inline_mime: str | None = None
             if include_base64:
-                if max_inline_bytes is None or len(encoded) <= max_inline_bytes:
+                if max_inline_bytes is not None and max_inline_bytes <= 0:
+                    inline_bytes = None
+                    inline_mode = "omitted_too_large"
+                    inline_mime = None
+                elif max_inline_bytes is None or len(encoded) <= max_inline_bytes:
                     inline_bytes = encoded
                     inline_mode = "full"
                     inline_mime = "image/png" if fmt == "png" else "image/jpeg"
                 else:
                     # Generate a context-safe downscaled JPEG preview for multimodal agents;
                     # step quality down if a high-detail scene slightly exceeds max_inline_bytes.
+                    preview_dims = self.compute_preview_dimensions(
+                        frame.width, frame.height, rotation=rot, max_edge=inline_max_width
+                    )
+                    qualities: tuple[int, ...] = (78, 60, 45)
+                    if preview_dims is None and fmt in ("jpeg", "jpg"):
+                        qualities = tuple(q for q in qualities if q < qual)
                     preview_fit: bytes | None = None
-                    for q in (78, 60, 45):
+                    for q in qualities:
                         candidate = self._encode_inline_preview(
                             frame, rotation=rot, max_width=inline_max_width, quality=q
                         )
