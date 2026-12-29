@@ -133,30 +133,45 @@ def write_vcm_power_marker(bus: int, addr: int, powered_down: bool) -> None:
     DW9714 hardware clears bit 7 (PD) to 0 when read back after `[0x80, 0x00]`, so
     status callers combine live I2C readback with this marker to report truthful
     zero-current idle state without misleading agents.
+
+    Uses fixed 3-byte payloads (`b"pd\\n"` / `b"on\\n"`) overwritten in-place at offset 0
+    without pre-truncating to 0 bytes, preventing transient 0-byte read races.
     """
     if os.name != "posix":
         return
     path = _vcm_marker_path(bus, addr)
     payload = b"pd\n" if powered_down else b"on\n"
     no_follow = getattr(os, "O_NOFOLLOW", 0)
+    nonblock = getattr(os, "O_NONBLOCK", 0)
     fd = -1
     try:
-        try:
-            fd = os.open(str(path), os.O_RDWR | no_follow)
-            if not stat.S_ISREG(os.fstat(fd).st_mode):
-                return
-        except FileNotFoundError:
+        for _ in range(8):
             try:
-                fd = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_RDWR | no_follow, 0o666)
+                fd = os.open(str(path), os.O_RDWR | no_follow | nonblock)
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    return
+                break
+            except FileNotFoundError:
                 try:
-                    os.fchmod(fd, 0o666)
+                    fd = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_RDWR | no_follow, 0o666)
+                    try:
+                        os.fchmod(fd, 0o666)
+                    except OSError:
+                        pass
+                    break
+                except FileExistsError:
+                    continue
                 except OSError:
-                    pass
+                    return
             except OSError:
                 return
-        os.ftruncate(fd, 0)
+        if fd < 0:
+            return
         os.lseek(fd, 0, os.SEEK_SET)
         os.write(fd, payload)
+        if os.fstat(fd).st_size > len(payload):
+            os.ftruncate(fd, len(payload))
     except OSError:
         pass
     finally:
@@ -167,23 +182,49 @@ def write_vcm_power_marker(bus: int, addr: int, powered_down: bool) -> None:
                 pass
 
 
+def _read_regular_marker_file(path: Path) -> tuple[int, bool] | None:
+    """Safely read a regular VCM marker file (no symlink/FIFO following) -> (mtime_ns, is_pd)."""
+    no_follow = getattr(os, "O_NOFOLLOW", 0)
+    nonblock = getattr(os, "O_NONBLOCK", 0)
+    fd = -1
+    try:
+        fd = os.open(str(path), os.O_RDONLY | no_follow | nonblock)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        raw = os.read(fd, 16).decode("ascii", errors="ignore").strip().lower()
+        if raw == "pd":
+            return st.st_mtime_ns, True
+        if raw == "on":
+            return st.st_mtime_ns, False
+        return None
+    except OSError:
+        return None
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
 def read_vcm_power_marker(bus: int, addr: int) -> bool | None:
-    """Return True if last recorded hardware state is PD=1, False if energized, None if unknown."""
+    """Return newest valid hardware power marker (True=PD=1, False=energized, None=unknown).
+
+    Checks both `/run/tspi-cam` and `/tmp` safely (O_NOFOLLOW, O_NONBLOCK, S_ISREG) and
+    selects the newest valid regular file by `st_mtime_ns` to prevent split-brain staleness.
+    """
     if os.name != "posix":
         return None
+    newest: tuple[int, bool] | None = None
     for candidate in (
         DEFAULT_RUNTIME_DIR / f"vcm_i2c{int(bus)}_{int(addr):02x}.state",
         Path("/tmp") / f"tspi-vcm_i2c{int(bus)}_{int(addr):02x}.state",
     ):
-        try:
-            val = candidate.read_text(encoding="ascii", errors="ignore").strip().lower()
-        except OSError:
-            continue
-        if val == "pd":
-            return True
-        if val == "on":
-            return False
-    return None
+        entry = _read_regular_marker_file(candidate)
+        if entry is not None and (newest is None or entry[0] > newest[0]):
+            newest = entry
+    return newest[1] if newest is not None else None
 
 
 def infer_vcm_powered_down(
@@ -194,18 +235,19 @@ def infer_vcm_powered_down(
 ) -> bool:
     """Infer truthful DW9714 coil power-down state from live I2C readback + software marker.
 
-    Live hardware readback always takes precedence: any non-zero DAC position or active
-    moving flag guarantees the coil is energized (`False`). When readback is `0x0000`
-    (which DW9714 returns both after `PD=1` and at cold boot), the marker and sensor PM
-    state disambiguate idle zero-current power-down from an awake zero-DAC hold.
+    Live hardware readback always takes precedence: any non-zero DAC position, active
+    moving flag, or non-zero slew code (when raw PD bit is 0) proves the coil is awake
+    (`False`), since DW9714 in PD=1 always reads back `0x0000`.
     """
     if state.position > 0 or state.moving:
         return False
     if state.power_down:
         return True
+    if state.slew_code != 0:
+        return False
     if marker is not None:
         return bool(marker)
-    return bool(sensor_suspended and state.slew_code == 0)
+    return bool(sensor_suspended)
 
 
 class DW9714VCM:

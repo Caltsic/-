@@ -104,7 +104,7 @@ def get_default_rotation() -> Rotation:
     for cfg_path in (user_config_path(), SYSTEM_CONFIG_PATH):
         try:
             raw = json.loads(cfg_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+        except (OSError, ValueError):
             continue
         if isinstance(raw, dict):
             rot = _parse_rotation_value(raw.get("default_rotation"))
@@ -124,7 +124,7 @@ def set_default_rotation(rotation: int, path: Path | None = None) -> Path:
         loaded = json.loads(target.read_text(encoding="utf-8"))
         if isinstance(loaded, dict):
             existing = loaded
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):
         pass
     existing["default_rotation"] = int(rot)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -142,6 +142,11 @@ def set_default_rotation(rotation: int, path: Path | None = None) -> Path:
             json.dump(existing, fh, ensure_ascii=False, indent=2)
             fh.write("\n")
             fh.flush()
+        if os.name == "posix":
+            try:
+                os.chmod(tmp_path, 0o644)
+            except OSError:
+                pass
         os.replace(tmp_path, target)
         tmp_path = None
     finally:

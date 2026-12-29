@@ -18,6 +18,7 @@ from .config import (
     DEFAULT_RUNTIME_DIR,
     ExposureConfig,
     FocusConfig,
+    get_default_rotation,
     parse_resolution,
     resolve_focus_position,
 )
@@ -105,6 +106,14 @@ def _config_from_params(params: dict[str, Any], base: CameraConfig | None = None
         max_warmup_frames=cfg.exposure.max_warmup_frames,
         ae_stable_delta=cfg.exposure.ae_stable_delta,
     )
+    raw_rot = params.get("rotation")
+    if isinstance(raw_rot, bool):
+        raise ValueError(f"rotation must be 0, 90, 180, or 270, got {raw_rot!r}")
+    if raw_rot is not None:
+        eff_rotation = int(raw_rot)
+    else:
+        eff_rotation = int(get_default_rotation()) if base is None else int(cfg.rotation)
+
     return CameraConfig(
         width=w,
         height=h,
@@ -113,7 +122,7 @@ def _config_from_params(params: dict[str, Any], base: CameraConfig | None = None
         zoom_center_x=float(params.get("zoom_center_x", cfg.zoom_center_x)),
         zoom_center_y=float(params.get("zoom_center_y", cfg.zoom_center_y)),
         crop_roi=crop_roi,  # type: ignore[arg-type]
-        rotation=int(params.get("rotation", cfg.rotation)),  # type: ignore[arg-type]
+        rotation=eff_rotation,  # type: ignore[arg-type]
         image_format=params.get("image_format", cfg.image_format),
         jpeg_quality=int(params.get("jpeg_quality", cfg.jpeg_quality)),
         focus=focus,

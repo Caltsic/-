@@ -568,6 +568,12 @@ class TestResolutionAndCropMath(unittest.TestCase):
                         with self.assertRaises(ValueError):
                             set_default_rotation(bad)  # type: ignore[arg-type]
 
+                    # Corrupt non-UTF-8 config bytes must not crash get/set_default_rotation
+                    cfg_file.write_bytes(b"\xff\xfe\x00invalid-utf8")
+                    self.assertEqual(get_default_rotation(), 0)
+                    set_default_rotation(180)
+                    self.assertEqual(get_default_rotation(), 180)
+
     def test_lock_holder_description_reads_proc_cmdline(self) -> None:
         from unittest import mock
 
@@ -579,7 +585,11 @@ class TestResolutionAndCropMath(unittest.TestCase):
 
             pdir2 = Path(td) / "999"
             pdir2.mkdir()
-            (pdir2 / "cmdline").write_bytes(b"python3\x00-m\x00tspi_cam.cli\x00")
+            (pdir2 / "cmdline").write_bytes(b"python3\x00-u\x00-B\x00-W\x00ignore\x00-m\x00tspi_cam.cli\x00")
+
+            pdir3 = Path(td) / "1001"
+            pdir3.mkdir()
+            (pdir3 / "cmdline").write_bytes(b"python3\x00-u\x00/usr/local/bin/tspi-cam-console\x00")
 
             orig_path = Path
 
@@ -591,7 +601,9 @@ class TestResolutionAndCropMath(unittest.TestCase):
             with mock.patch("tspi_cam.lock.Path", side_effect=fake_path):
                 self.assertEqual(_describe_lock_holder("16447"), "pid 16447 (tspi-cam-console)")
                 self.assertEqual(_describe_lock_holder("999"), "pid 999 (tspi_cam.cli)")
+                self.assertEqual(_describe_lock_holder("1001"), "pid 1001 (tspi-cam-console)")
                 self.assertEqual(_describe_lock_holder("40404"), "pid 40404")
+                self.assertEqual(_describe_lock_holder("\u0661\u0662"), "pid \u0661\u0662")
                 self.assertEqual(_describe_lock_holder(""), "")
 
 

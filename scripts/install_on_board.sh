@@ -67,9 +67,11 @@ echo "[5/5] Registering MCP server and concise instructions for on-board agents 
 if command -v agy >/dev/null 2>&1 && id lckfb >/dev/null 2>&1; then
     su - lckfb -c 'agy mcp add tspi_cam tspi-cam mcp' >/dev/null 2>&1 || true
     if [ -f "${INSTALL_ROOT}/docs/mcp_instructions.md" ]; then
+        su - lckfb -c 'mkdir -p "$HOME/.gemini/antigravity-cli/mcp/tspi_cam"' >/dev/null 2>&1 || true
         AGY_MCP_DIR="/home/lckfb/.gemini/antigravity-cli/mcp/tspi_cam"
-        mkdir -p "${AGY_MCP_DIR}"
-        install -m 644 -o lckfb -g lckfb "${INSTALL_ROOT}/docs/mcp_instructions.md" "${AGY_MCP_DIR}/instructions.md"
+        if [ -d "${AGY_MCP_DIR}" ]; then
+            install -m 644 -o lckfb -g lckfb "${INSTALL_ROOT}/docs/mcp_instructions.md" "${AGY_MCP_DIR}/instructions.md"
+        fi
     fi
 fi
 

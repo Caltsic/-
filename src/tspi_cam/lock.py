@@ -85,7 +85,7 @@ def _describe_lock_holder(pid_str: str) -> str:
     raw = pid_str.strip()
     if not raw:
         return ""
-    if not raw.isdigit():
+    if not (raw.isascii() and raw.isdigit()):
         return f"pid {raw}"
     proc_dir = Path("/proc") / raw
     name = ""
@@ -95,13 +95,21 @@ def _describe_lock_holder(pid_str: str) -> str:
         if args:
             prog = Path(args[0]).name
             if prog.startswith("python") and len(args) >= 2:
-                arg1 = args[1]
-                if arg1 == "-m" and len(args) >= 3:
-                    name = args[2]
-                elif not arg1.startswith("-"):
-                    name = Path(arg1).name
-                else:
-                    name = prog
+                idx = 1
+                while idx < len(args) and args[idx].startswith("-"):
+                    flag = args[idx]
+                    if flag == "-m" and idx + 1 < len(args):
+                        name = args[idx + 1]
+                        break
+                    if flag in ("-c", "--"):
+                        name = prog
+                        break
+                    if flag in ("-W", "-X") and idx + 1 < len(args):
+                        idx += 2
+                        continue
+                    idx += 1
+                if not name:
+                    name = Path(args[idx]).name if idx < len(args) else prog
             else:
                 name = prog
     except OSError:

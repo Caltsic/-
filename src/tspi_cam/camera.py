@@ -180,19 +180,25 @@ class IMX415Camera:
                 return
             except (V4L2Error, OSError):
                 # Fall back cleanly to full close + reopen
+                try:
+                    self._stream.close()
+                finally:
+                    self._stream = None
+                    self._active_size = None
+                    self._active_crop = None
+                    self._requested_crop = None
+                    self._ae_warmed = False
+                    self._fast_rewarm = False
+        elif self._stream is not None:
+            try:
                 self._stream.close()
+            finally:
                 self._stream = None
                 self._active_size = None
                 self._active_crop = None
                 self._requested_crop = None
+                self._ae_warmed = False
                 self._fast_rewarm = False
-        elif self._stream is not None:
-            self._stream.close()
-            self._stream = None
-            self._active_size = None
-            self._active_crop = None
-            self._requested_crop = None
-            self._fast_rewarm = False
 
         stream = V4L2MplaneStream(self.topology.video_device, buffer_count=4)
         try:
@@ -249,8 +255,13 @@ class IMX415Camera:
     def _ensure_subdev_settings(self, exp: ExposureConfig, fps: float) -> None:
         if self.topology is None:
             return
+        prev_key = self._applied_subdev_key
         key = self._subdev_key(exp, fps)
-        if self._applied_subdev_key != key:
+        if prev_key != key:
+            # Switching from manual exposure back to auto AE requires full AE convergence,
+            # not the 3-frame fast rewarm path.
+            if prev_key is not None and not prev_key[2] and exp.auto:
+                self._fast_rewarm = False
             self._apply_subdev_settings(exp, fps)
             if self._stream is not None and self._stream.is_streaming and self._ae_warmed:
                 self._stream.flush_stale()
@@ -893,9 +904,8 @@ class IMX415Camera:
             except Exception as exc:
                 vcm_state = {"error": str(exc)}
 
-        vcm_idle_ok = (
-            vcm_state is None
-            or (isinstance(vcm_state, dict) and bool(vcm_state.get("power_down", False)))
+        vcm_idle_ok = (topo.vcm_addr is None) or (
+            isinstance(vcm_state, dict) and bool(vcm_state.get("power_down", False))
         )
         return {
             "topology": topo.as_dict(),
@@ -909,17 +919,20 @@ class IMX415Camera:
     def force_power_off(i2c_bus: int | None = None, vcm_addr: int = 0x0C) -> dict[str, Any]:
         """Unconditionally send VCM PD=1 (`[0x80, 0x00]`), verify hardware readback, and report PM."""
         topo = discover_camera(i2c_bus=i2c_bus, vcm_addr=vcm_addr)
+        pm = read_sensor_runtime_status(topo.sensor_i2c_id)
         vcm_pd = topo.vcm_addr is None
         vcm_state: dict[str, Any] | None = None
         if topo.vcm_addr is not None and topo.vcm_accessible:
             with DW9714VCM(bus=topo.i2c_bus, addr=topo.vcm_addr, power_down_on_close=False) as vcm:
-                vcm_pd = vcm.power_down()
+                write_ok = vcm.power_down()
                 st = vcm.read_state()
+                pm = read_sensor_runtime_status(topo.sensor_i2c_id)
                 inferred_pd = infer_vcm_powered_down(
                     st,
-                    marker=True if vcm_pd else False,
-                    sensor_suspended=(topo.runtime_status == "suspended"),
+                    marker=True if write_ok else False,
+                    sensor_suspended=(pm == "suspended"),
                 )
+                vcm_pd = bool(write_ok and inferred_pd)
                 vcm_state = {
                     "position": st.position,
                     "power_down": inferred_pd,
@@ -928,7 +941,6 @@ class IMX415Camera:
                     "slew_code": st.slew_code,
                     "coil_state": "powered_down" if inferred_pd else "energized",
                 }
-        pm = read_sensor_runtime_status(topo.sensor_i2c_id)
         return {
             "vcm_powered_down": vcm_pd,
             "vcm_state": vcm_state,
