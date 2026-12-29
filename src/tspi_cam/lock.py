@@ -57,10 +57,11 @@ def _open_lock_file_sticky_safe(path: Path) -> int:
     completely while never mutating process-wide `os.umask`.
     """
     no_follow = getattr(os, "O_NOFOLLOW", 0)
+    nonblock = getattr(os, "O_NONBLOCK", 0)
     last_exc: OSError | None = None
     for _ in range(8):
         try:
-            fd = os.open(str(path), os.O_RDWR | no_follow)
+            fd = os.open(str(path), os.O_RDWR | no_follow | nonblock)
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode):
                 os.close(fd)

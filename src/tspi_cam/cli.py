@@ -33,14 +33,20 @@ def _parse_center(val: str) -> tuple[float, float]:
     parts = [p.strip() for p in val.split(",")]
     if len(parts) != 2:
         raise argparse.ArgumentTypeError("center must be 'cx,cy' in 0.0..1.0 (e.g. 0.5,0.5)")
-    return float(parts[0]), float(parts[1])
+    try:
+        return float(parts[0]), float(parts[1])
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"Invalid center '{val}': expected floats 'cx,cy'") from exc
 
 
 def _parse_roi(val: str) -> tuple[float, float, float, float]:
     parts = [p.strip() for p in val.split(",")]
     if len(parts) != 4:
         raise argparse.ArgumentTypeError("roi must be 'x,y,w,h' in 0.0..1.0 (e.g. 0.25,0.25,0.5,0.5)")
-    return float(parts[0]), float(parts[1]), float(parts[2]), float(parts[3])
+    try:
+        return float(parts[0]), float(parts[1]), float(parts[2]), float(parts[3])
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"Invalid roi '{val}': expected floats 'x,y,w,h'") from exc
 
 
 def _parse_focus_pos(val: str | None) -> int | None:
@@ -199,14 +205,13 @@ def _cmd_capture(args: argparse.Namespace) -> int:
         return 0
 
     cfg = _build_config_from_args(args)
-    cam = IMX415Camera(cfg)
-    res = cam.snap(
+    cap_res = IMX415Camera(cfg).snap(
         output_path=out_path,
         focus_pos=focus_pos,
         include_base64=args.base64,
         close_after=True,
     )
-    _emit(res.as_dict(), args.json)
+    _emit(cap_res.as_dict(), args.json)
     return 0
 
 
@@ -269,29 +274,14 @@ def _cmd_video(args: argparse.Namespace) -> int:
         _emit(res, args.json)
         return 0
 
-    w, h = parse_resolution(args.resolution)
-    cfg = CameraConfig(
-        width=w,
-        height=h,
-        fps=args.fps,
-        zoom=args.zoom,
-        zoom_center_x=args.center[0],
-        zoom_center_y=args.center[1],
-        crop_roi=args.roi,
-        rotation=_effective_rotation(args),  # type: ignore[arg-type]
-        focus=FocusConfig(
-            mode=focus_mode,
-            position=focus_pos,
-        ),
-        exposure=ExposureConfig(hflip=args.hflip, vflip=args.vflip),
-    )
-    res = IMX415Camera(cfg).record_video(
+    cfg = _build_config_from_args(args)
+    vid_res = IMX415Camera(cfg).record_video(
         output_path=args.output,
         duration_sec=args.duration,
         codec=args.codec,
         bitrate_kbps=args.bitrate,
     )
-    _emit(res.as_dict(), args.json)
+    _emit(vid_res.as_dict(), args.json)
     return 0
 
 
@@ -305,8 +295,8 @@ def _cmd_focus(args: argparse.Namespace) -> int:
             "focus_roi": list(args.focus_roi),
             "close_after": args.power_down,
         }
-        res = client.call("focus", params)
-        _emit(res, args.json)
+        daemon_res = client.call("focus", params)
+        _emit(daemon_res, args.json)
         return 0
 
     cfg = CameraConfig(
@@ -320,11 +310,8 @@ def _cmd_focus(args: argparse.Namespace) -> int:
         ),
     )
     with IMX415Camera(cfg) as cam:
-        if pos is not None:
-            res = cam.set_focus(pos)
-        else:
-            res = cam.autofocus()
-    _emit(res.as_dict(), args.json)
+        focus_res = cam.set_focus(pos) if pos is not None else cam.autofocus()
+    _emit(focus_res.as_dict(), args.json)
     return 0
 
 
@@ -364,6 +351,11 @@ def _cmd_config(args: argparse.Namespace) -> int:
         "config_path": saved_path or str(user_config_path()),
     }
     _emit(payload, args.json)
+    return 0
+
+
+def _cmd_mcp(args: argparse.Namespace) -> int:
+    serve_stdio(args.socket, idle_timeout_sec=args.idle_timeout)
     return 0
 
 
@@ -519,7 +511,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="In-process warm session auto-sleep timeout in seconds when keep_warm=true (default: 15s)",
     )
-    p_mcp.set_defaults(func=lambda a: (serve_stdio(a.socket, idle_timeout_sec=a.idle_timeout), 0)[1])
+    p_mcp.set_defaults(func=_cmd_mcp)
 
     p_stf = sub.add_parser("selftest", help="Run live hardware self-test (AF, 1080p, 2x zoom, PM suspend)")
     p_stf.add_argument("--json", action="store_true")

@@ -19,10 +19,11 @@ import tspi_cam_console
 from tspi_cam import CameraConfig, CameraError
 from tspi_cam_console.backend import (
     CameraConsoleBackend,
+    _coerce_int as _console_coerce_int,
     _daemon_params_from_config,
     build_camera_config,
 )
-from tspi_cam_console.server import MAX_JSON_BODY_BYTES, create_console_server
+from tspi_cam_console.server import MAX_JSON_BODY_BYTES, _parse_byte_range, create_console_server
 
 CORE_SRC_DIR = Path(tspi_cam.__file__).resolve().parent
 CONSOLE_SRC_DIR = Path(tspi_cam_console.__file__).resolve().parent
@@ -213,10 +214,32 @@ class TestDecouplingContract(unittest.TestCase):
         self.assertEqual(d_params["rotation"], 0)
         self.assertEqual((d_params["width"], d_params["height"]), (1280, 720))
 
-        # Bad JSON field types must raise ValueError (-> HTTP 400), never TypeError (-> HTTP 500)
-        for bad in ({"zoom": None}, {"crop_roi": 123}, {"rotation": "bad"}, {"fps": True}):
+        # Bad JSON field types must raise ValueError (-> HTTP 400), never TypeError/OverflowError (-> HTTP 500)
+        for bad in ({"zoom": None}, {"crop_roi": 123}, {"rotation": "bad"}, {"fps": True}, {"zoom": float("nan")}):
             with self.assertRaises(ValueError):
                 build_camera_config(bad)
+        for bad_int in (3.7, float("inf"), float("nan"), True, None):
+            with self.assertRaises(ValueError):
+                _console_coerce_int(bad_int, "count")
+        self.assertIsNone(_parse_byte_range("items=0-5", 100))
+
+    def test_stop_preview_when_closed_reports_vcm_independently_of_sensor(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="tspi_console_stop_") as td:
+            backend = CameraConsoleBackend(media_dir=td, idle_timeout_sec=10.0, use_daemon=False)
+            try:
+                fake_hw = {
+                    "topology": {"runtime_status": "active", "vcm_addr": 0x0C},
+                    "vcm_state": {"position": 0, "power_down": True, "moving": False, "slew_code": 0},
+                    "low_power_idle": False,
+                }
+                with mock.patch("tspi_cam_console.backend.IMX415Camera.hardware_status", return_value=fake_hw):
+                    res = backend.stop_preview()
+                self.assertFalse(res["was_open"])
+                self.assertEqual(res["sensor_runtime_status"], "active")
+                self.assertTrue(res["vcm_powered_down"])
+                self.assertFalse(res["low_power_idle"])
+            finally:
+                backend.shutdown()
 
 
 class TestConsoleHTTPServer(unittest.TestCase):
@@ -395,8 +418,14 @@ class TestConsoleHTTPServer(unittest.TestCase):
         st_big, _, _ = self._request("POST", "/api/capture", body=huge, headers={"Content-Type": "application/json"})
         self.assertEqual(st_big, 413)
 
-        # Bad JSON field types return 400 (never 500)
-        for bad_body in (b"[1,2,3]", b'{"zoom": null}', b'{"crop_roi": 123}'):
+        # Bad JSON field types and non-finite JSON constants return 400 (never 500)
+        for bad_body in (
+            b"[1,2,3]",
+            b'{"zoom": null}',
+            b'{"crop_roi": 123}',
+            b'{"zoom": Infinity}',
+            b'{"fps": NaN}',
+        ):
             st_bad, _, _ = self._request(
                 "POST",
                 "/api/capture",

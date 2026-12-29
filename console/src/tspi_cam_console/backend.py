@@ -13,8 +13,10 @@ Zero-idle-power guarantee:
 from __future__ import annotations
 
 import base64
+import math
 import os
 import re
+import stat
 import tempfile
 import threading
 import time
@@ -26,14 +28,10 @@ from tspi_cam import (
     CameraError,
     DaemonClient,
     DaemonError,
-    ExposureConfig,
     FOCUS_PRESETS,
-    FocusConfig,
     IMX415Camera,
     RESOLUTION_PRESETS,
-    parse_resolution,
 )
-from tspi_cam.config import resolve_focus_position
 
 _SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _ALLOWED_PREVIEW_MAX_WIDTH = 1920
@@ -45,21 +43,50 @@ class ConsoleBackendProtocol(Protocol):
 
     media_dir: Path
 
-    def get_status(self) -> dict[str, Any]: ...
-    def capture(self, params: dict[str, Any]) -> dict[str, Any]: ...
-    def focus(self, params: dict[str, Any]) -> dict[str, Any]: ...
-    def burst(self, params: dict[str, Any]) -> dict[str, Any]: ...
-    def record_video(self, params: dict[str, Any]) -> dict[str, Any]: ...
-    def power_off(self) -> dict[str, Any]: ...
-    def acquire_preview(self, params: dict[str, Any]) -> int: ...
-    def next_preview_frame(self, session_id: int) -> bytes | None: ...
-    def update_preview_config(self, params: dict[str, Any]) -> dict[str, Any]: ...
-    def release_preview(self, session_id: int) -> None: ...
-    def stop_preview(self) -> dict[str, Any]: ...
-    def list_media(self) -> list[dict[str, Any]]: ...
-    def resolve_media_file(self, filename: str) -> Path | None: ...
-    def request_stop(self) -> None: ...
-    def shutdown(self) -> None: ...
+    def get_status(self) -> dict[str, Any]:
+        ...
+
+    def capture(self, params: dict[str, Any]) -> dict[str, Any]:
+        ...
+
+    def focus(self, params: dict[str, Any]) -> dict[str, Any]:
+        ...
+
+    def burst(self, params: dict[str, Any]) -> dict[str, Any]:
+        ...
+
+    def record_video(self, params: dict[str, Any]) -> dict[str, Any]:
+        ...
+
+    def power_off(self) -> dict[str, Any]:
+        ...
+
+    def acquire_preview(self, params: dict[str, Any]) -> int:
+        ...
+
+    def next_preview_frame(self, session_id: int) -> bytes | None:
+        ...
+
+    def update_preview_config(self, params: dict[str, Any]) -> dict[str, Any]:
+        ...
+
+    def release_preview(self, session_id: int) -> None:
+        ...
+
+    def stop_preview(self) -> dict[str, Any]:
+        ...
+
+    def list_media(self) -> list[dict[str, Any]]:
+        ...
+
+    def resolve_media_file(self, filename: str) -> Path | None:
+        ...
+
+    def request_stop(self) -> None:
+        ...
+
+    def shutdown(self) -> None:
+        ...
 
 
 def _default_media_dir() -> Path:
@@ -69,31 +96,27 @@ def _default_media_dir() -> Path:
 
 def _coerce_float(val: Any, name: str) -> float:
     if isinstance(val, bool) or val is None:
-        raise ValueError(f"Parameter '{name}' must be a number, got {val!r}")
+        raise ValueError(f"Parameter '{name}' must be a finite number, got {val!r}")
     try:
-        return float(val)
+        out = float(val)
     except (TypeError, ValueError) as exc:
-        raise ValueError(f"Parameter '{name}' must be a number, got {val!r}") from exc
+        raise ValueError(f"Parameter '{name}' must be a finite number, got {val!r}") from exc
+    if not math.isfinite(out):
+        raise ValueError(f"Parameter '{name}' must be a finite number, got {val!r}")
+    return out
 
 
 def _coerce_int(val: Any, name: str) -> int:
     if isinstance(val, bool) or val is None:
         raise ValueError(f"Parameter '{name}' must be an integer, got {val!r}")
+    if isinstance(val, float):
+        if not (math.isfinite(val) and val.is_integer()):
+            raise ValueError(f"Parameter '{name}' must be an integer, got {val!r}")
+        return int(val)
     try:
         return int(val)
     except (TypeError, ValueError) as exc:
         raise ValueError(f"Parameter '{name}' must be an integer, got {val!r}") from exc
-
-
-def _coerce_roi(raw: Any, name: str) -> tuple[float, float, float, float]:
-    if not isinstance(raw, (list, tuple)) or len(raw) != 4:
-        raise ValueError(f"Parameter '{name}' must be a 4-element [x, y, w, h] array, got {raw!r}")
-    return (
-        _coerce_float(raw[0], f"{name}[0]"),
-        _coerce_float(raw[1], f"{name}[1]"),
-        _coerce_float(raw[2], f"{name}[2]"),
-        _coerce_float(raw[3], f"{name}[3]"),
-    )
 
 
 def build_camera_config(params: dict[str, Any], *, preview_mode: bool = False) -> CameraConfig:
@@ -101,79 +124,19 @@ def build_camera_config(params: dict[str, Any], *, preview_mode: bool = False) -
     if not isinstance(params, dict):
         raise ValueError("Parameters must be a JSON object")
 
-    default_res = "720p" if preview_mode else "1080p"
-    res_spec = params.get("resolution")
-    if res_spec is None or res_spec == "":
-        res_spec = default_res
-    elif not isinstance(res_spec, str):
-        raise ValueError(f"Parameter 'resolution' must be a string, got {res_spec!r}")
-    w, h = parse_resolution(res_spec)
-
-    if params.get("width") is not None or params.get("height") is not None:
-        if params.get("width") is None or params.get("height") is None:
-            raise ValueError("Both 'width' and 'height' must be provided together")
-        w, h = parse_resolution((_coerce_int(params["width"], "width"), _coerce_int(params["height"], "height")))
-
-    if preview_mode:
-        w = min(w, _ALLOWED_PREVIEW_MAX_WIDTH)
-        h = min(h, _ALLOWED_PREVIEW_MAX_HEIGHT)
-
-    roi_raw = params.get("crop_roi")
-    crop_roi = _coerce_roi(roi_raw, "crop_roi") if roi_raw is not None else None
-
-    focus_roi_raw = params.get("focus_roi")
-    focus_roi = _coerce_roi(focus_roi_raw, "focus_roi") if focus_roi_raw is not None else (0.25, 0.25, 0.5, 0.5)
-
-    focus_pos_raw = params.get("focus_pos")
-    if focus_pos_raw is not None and not isinstance(focus_pos_raw, (int, str)):
-        raise ValueError(f"Parameter 'focus_pos' must be an int or preset string, got {focus_pos_raw!r}")
-    focus_pos = resolve_focus_position(focus_pos_raw)
-
-    focus_mode_raw = params.get("focus_mode", "auto")
-    if not isinstance(focus_mode_raw, str):
-        raise ValueError(f"Parameter 'focus_mode' must be a string, got {focus_mode_raw!r}")
-    focus_mode = focus_mode_raw
-    if focus_pos is not None and focus_mode == "auto":
-        focus_mode = "manual"
-
-    exp_val = _coerce_int(params["exposure"], "exposure") if params.get("exposure") is not None else None
-    gain_val = _coerce_int(params["analogue_gain"], "analogue_gain") if params.get("analogue_gain") is not None else None
-    if "auto_exposure" in params and params["auto_exposure"] is not None:
-        auto_exp = bool(params["auto_exposure"])
-    else:
-        auto_exp = exp_val is None and gain_val is None
-
-    fmt_raw = "jpeg" if preview_mode else params.get("image_format", "jpeg")
-    if not isinstance(fmt_raw, str):
-        raise ValueError(f"Parameter 'image_format' must be a string, got {fmt_raw!r}")
-
-    quality_raw = params.get("jpeg_quality", 78 if preview_mode else 90)
-    quality = _coerce_int(quality_raw, "jpeg_quality")
-
-    return CameraConfig(
-        width=w,
-        height=h,
-        fps=_coerce_float(params.get("fps", 30.0), "fps"),
-        zoom=_coerce_float(params.get("zoom", 1.0), "zoom"),
-        zoom_center_x=_coerce_float(params.get("zoom_center_x", 0.5), "zoom_center_x"),
-        zoom_center_y=_coerce_float(params.get("zoom_center_y", 0.5), "zoom_center_y"),
-        crop_roi=crop_roi,
-        rotation=_coerce_int(params.get("rotation", 0), "rotation"),  # type: ignore[arg-type]
-        image_format=fmt_raw,  # type: ignore[arg-type]
-        jpeg_quality=quality,
-        focus=FocusConfig(
-            mode=focus_mode,  # type: ignore[arg-type]
-            position=focus_pos,
-            roi=focus_roi,
-        ),
-        exposure=ExposureConfig(
-            auto=auto_exp,
-            exposure=exp_val,
-            analogue_gain=gain_val,
-            hflip=bool(params.get("hflip", False)),
-            vflip=bool(params.get("vflip", False)),
-        ),
-    ).validated()
+    effective_params: dict[str, Any] = {**params, "image_format": "jpeg"} if preview_mode else params
+    cfg = CameraConfig.from_mapping(
+        effective_params,
+        default_resolution="720p" if preview_mode else "1080p",
+        default_rotation=0,
+        default_jpeg_quality=78 if preview_mode else 90,
+        strict=True,
+    )
+    if preview_mode and (cfg.width > _ALLOWED_PREVIEW_MAX_WIDTH or cfg.height > _ALLOWED_PREVIEW_MAX_HEIGHT):
+        cfg.width = min(cfg.width, _ALLOWED_PREVIEW_MAX_WIDTH)
+        cfg.height = min(cfg.height, _ALLOWED_PREVIEW_MAX_HEIGHT)
+        cfg = cfg.validated()
+    return cfg
 
 
 def _daemon_params_from_config(cfg: CameraConfig, output_path: Path) -> dict[str, Any]:
@@ -262,25 +225,29 @@ class CameraConsoleBackend:
             except Exception:
                 pass
 
-    def _prune_media_locked(self) -> None:
-        dated: list[tuple[float, Path]] = []
+    def _scan_media_files(self) -> list[tuple[float, Path, int]]:
+        dated: list[tuple[float, Path, int]] = []
         try:
             entries = list(self.media_dir.iterdir())
         except OSError:
-            return
+            return dated
         for p in entries:
             if p.name.startswith("."):
                 continue
             try:
                 st = p.stat()
-                if p.is_file():
-                    dated.append((st.st_mtime, p))
+                if stat.S_ISREG(st.st_mode):
+                    dated.append((st.st_mtime, p, st.st_size))
             except OSError:
                 continue
+        return dated
+
+    def _prune_media_locked(self) -> None:
+        dated = self._scan_media_files()
         if len(dated) <= self.max_media_files:
             return
         dated.sort(key=lambda item: item[0])
-        for _, stale in dated[: len(dated) - self.max_media_files]:
+        for _, stale, _ in dated[: len(dated) - self.max_media_files]:
             try:
                 stale.unlink()
             except OSError:
@@ -391,7 +358,7 @@ class CameraConsoleBackend:
 
     def focus(self, params: dict[str, Any]) -> dict[str, Any]:
         cfg = build_camera_config(params, preview_mode=True)
-        target_pos = cfg.focus.position
+        target_pos = cfg.focus.resolve_position()
 
         with self._mu:
             self._ensure_not_shutting_down()
@@ -502,9 +469,10 @@ class CameraConsoleBackend:
                 cam = IMX415Camera(cfg)
                 cam.open()
                 try:
-                    if cfg.focus.position is not None:
-                        cam.set_focus(cfg.focus.position)
-                        self._last_preview_focus = ("manual", cfg.focus.position)
+                    fpos = cfg.focus.resolve_position()
+                    if fpos is not None:
+                        cam.set_focus(fpos)
+                        self._last_preview_focus = ("manual", fpos)
                     elif cfg.focus.mode == "auto":
                         fres = cam.autofocus(cfg.focus)
                         self._last_preview_focus = ("auto", fres.position)
@@ -586,10 +554,11 @@ class CameraConsoleBackend:
             cam.set_fps(cfg.fps)
             cam.config.focus = cfg.focus
 
-            desired_focus = (cfg.focus.mode, cfg.focus.position)
+            fpos = cfg.focus.resolve_position()
+            desired_focus: tuple[str, int | None] = (cfg.focus.mode, fpos)
             if desired_focus != self._last_preview_focus:
-                if cfg.focus.position is not None:
-                    cam.set_focus(cfg.focus.position)
+                if fpos is not None:
+                    cam.set_focus(fpos)
                 elif cfg.focus.mode == "off":
                     cam.snap(output_path=None, focus_mode="off", include_base64=False, close_after=False)
                 self._last_preview_focus = desired_focus
@@ -615,30 +584,21 @@ class CameraConsoleBackend:
                 return {"was_open": True, **st}
             hw = IMX415Camera.hardware_status()
             pm = hw["topology"]["runtime_status"]
+            vcm_st = hw.get("vcm_state")
+            vcm_pd = (hw["topology"].get("vcm_addr") is None) or (
+                isinstance(vcm_st, dict) and bool(vcm_st.get("power_down", False))
+            )
             return {
                 "was_open": False,
                 "sensor_runtime_status": pm,
-                "vcm_powered_down": hw["low_power_idle"],
+                "vcm_powered_down": vcm_pd,
                 "low_power_idle": hw["low_power_idle"],
             }
 
     # ---- Media gallery & safe path resolution ----
 
     def list_media(self) -> list[dict[str, Any]]:
-        dated: list[tuple[float, Path, int]] = []
-        try:
-            entries = list(self.media_dir.iterdir())
-        except OSError:
-            return []
-        for p in entries:
-            if p.name.startswith("."):
-                continue
-            try:
-                st = p.stat()
-                if p.is_file():
-                    dated.append((st.st_mtime, p, st.st_size))
-            except OSError:
-                continue
+        dated = self._scan_media_files()
         dated.sort(key=lambda item: item[0], reverse=True)
         items: list[dict[str, Any]] = []
         for mtime, p, size_bytes in dated[: self.max_media_files]:

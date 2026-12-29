@@ -35,20 +35,15 @@ V4L2_SEL_TGT_CROP = 0x0000
 
 # FourCC pixel formats
 V4L2_PIX_FMT_NV12 = int.from_bytes(b"NV12", "little")
-V4L2_PIX_FMT_NV21 = int.from_bytes(b"NV21", "little")
-V4L2_PIX_FMT_UYVY = int.from_bytes(b"UYVY", "little")
 
 # IMX415 subdev V4L2 control IDs (verified on /dev/v4l-subdev7)
 V4L2_CID_EXPOSURE = 0x00980911
 V4L2_CID_HFLIP = 0x00980914
 V4L2_CID_VFLIP = 0x00980915
 V4L2_CID_VBLANK = 0x009E0901
-V4L2_CID_HBLANK = 0x009E0902
 V4L2_CID_ANALOGUE_GAIN = 0x009E0903
 
 # Verified Linux aarch64 ioctl numbers
-VIDIOC_QUERYCAP = 0x80685600
-VIDIOC_G_FMT = 0xC0D05604
 VIDIOC_S_FMT = 0xC0D05605
 VIDIOC_REQBUFS = 0xC0145608
 VIDIOC_QUERYBUF = 0xC0585609
@@ -350,6 +345,15 @@ class V4L2MplaneStream:
         self.bytesperline = int(fmt.fmt.pix_mp.plane_fmt[0].bytesperline) or self.width
         return self.width, self.height
 
+    def _make_buffer(self, planes: ctypes.Array, index: int = 0) -> V4L2Buffer:
+        buf = V4L2Buffer()
+        buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE
+        buf.memory = V4L2_MEMORY_MMAP
+        buf.index = index
+        buf.length = self.num_planes
+        buf.planes_ptr = ctypes.addressof(planes)
+        return buf
+
     def start(self) -> None:
         """Allocate MMAP buffers, queue them, and issue VIDIOC_STREAMON.
 
@@ -373,12 +377,7 @@ class V4L2MplaneStream:
 
             for idx in range(req.count):
                 planes = (V4L2Plane * self.num_planes)()
-                buf = V4L2Buffer()
-                buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE
-                buf.memory = V4L2_MEMORY_MMAP
-                buf.index = idx
-                buf.length = self.num_planes
-                buf.planes_ptr = ctypes.addressof(planes)
+                buf = self._make_buffer(planes, idx)
                 _xioctl(self._fd, VIDIOC_QUERYBUF, buf)
 
                 mapped_planes: list[mmap.mmap] = []
@@ -416,14 +415,7 @@ class V4L2MplaneStream:
 
     def _requeue_buffer(self, idx: int) -> None:
         assert self._fd is not None
-        requeue_planes = self._plane_arrays[idx]
-        requeue = V4L2Buffer()
-        requeue.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE
-        requeue.memory = V4L2_MEMORY_MMAP
-        requeue.index = idx
-        requeue.length = self.num_planes
-        requeue.planes_ptr = ctypes.addressof(requeue_planes)
-        _xioctl(self._fd, VIDIOC_QBUF, requeue)
+        _xioctl(self._fd, VIDIOC_QBUF, self._make_buffer(self._plane_arrays[idx], idx))
 
     def _wait_and_dqbuf(self, timeout_sec: float) -> tuple[V4L2Buffer, ctypes.Array]:
         if not self._streaming or self._fd is None:
@@ -433,11 +425,7 @@ class V4L2MplaneStream:
             raise V4L2Error(f"Timed out waiting {timeout_sec:.1f}s for frame from {self.device_path}")
 
         planes = (V4L2Plane * self.num_planes)()
-        buf = V4L2Buffer()
-        buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE
-        buf.memory = V4L2_MEMORY_MMAP
-        buf.length = self.num_planes
-        buf.planes_ptr = ctypes.addressof(planes)
+        buf = self._make_buffer(planes)
         _xioctl(self._fd, VIDIOC_DQBUF, buf)
         return buf, planes
 
@@ -511,11 +499,7 @@ class V4L2MplaneStream:
         flushed = 0
         for _ in range(max(1, int(max_drain))):
             planes = (V4L2Plane * self.num_planes)()
-            buf = V4L2Buffer()
-            buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE
-            buf.memory = V4L2_MEMORY_MMAP
-            buf.length = self.num_planes
-            buf.planes_ptr = ctypes.addressof(planes)
+            buf = self._make_buffer(planes)
             try:
                 fcntl.ioctl(self._fd, VIDIOC_DQBUF, buf)
             except OSError as exc:

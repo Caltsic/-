@@ -95,8 +95,9 @@ def main(argv: list[str] | None = None) -> int:
             signal.signal(signal.SIGTERM, _trigger_shutdown)
 
     bound_host, bound_port = server.server_address[:2]
+    host_str = bound_host.decode("utf-8", errors="replace") if isinstance(bound_host, bytes) else str(bound_host)
     print(
-        f"IMX415 Visual Console listening on http://{bound_host}:{bound_port} "
+        f"IMX415 Visual Console listening on http://{host_str}:{bound_port} "
         f"(zero idle power; preview auto-sleep={args.idle_timeout:.0f}s)",
         flush=True,
     )
