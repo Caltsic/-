@@ -23,7 +23,9 @@
     codec: "h264",
     clickMode: "zoom", // "zoom" | "focus"
     previewActive: false,
+    previewStartingUntil: 0,
     busy: false,
+    pollTimer: null,
     token: sessionStorage.getItem("tspi_console_token") || "",
     lastPayload: null,
   };
@@ -58,7 +60,7 @@
     state.busy = flag;
     $("vf-busy").hidden = !flag;
     $("vf-busy-text").textContent = text;
-    for (const id of ["btn-snap", "btn-af", "btn-burst", "btn-video", "btn-power-off"]) {
+    for (const id of ["btn-snap", "btn-preview", "btn-af", "btn-burst", "btn-video", "btn-power-off"]) {
       $(id).disabled = flag;
     }
   }
@@ -182,7 +184,9 @@
       $("topo-summary").textContent = `${topo.sensor_name} → ${topo.video_device} · 3A ${topo.rkaiq_running ? "ON" : "OFF"} · 自动休眠 ${con.idle_timeout_sec || 30}s`;
     }
 
-    if (!pActive && state.previewActive) {
+    if (pActive) {
+      state.previewStartingUntil = 0;
+    } else if (state.previewActive && Date.now() >= state.previewStartingUntil) {
       // Server watchdog auto-slept the preview!
       syncPreviewUI(false);
     }
@@ -361,18 +365,23 @@
     const params = collectParams(true);
     const qs = new URLSearchParams();
     for (const [k, v] of Object.entries(params)) {
-      if (v !== undefined && v !== null && !Array.isArray(v)) {
+      if (v === undefined || v === null) continue;
+      if (Array.isArray(v)) {
+        qs.set(k, v.join(","));
+      } else {
         qs.set(k, String(v));
       }
     }
     qs.set("_t", String(Date.now()));
     const streamUrl = `/api/stream.mjpg?${qs.toString()}`;
+    state.previewStartingUntil = Date.now() + 4000;
     syncPreviewUI(true);
     showImageInViewfinder(streamUrl, "实时取景中 — 变焦/对焦实时生效，关闭后自动休眠断电", null);
-    setTimeout(refreshStatus, 600);
+    setTimeout(refreshStatus, 1200);
   }
 
   async function stopPreview(silent = false) {
+    state.previewStartingUntil = 0;
     const img = $("vf-image");
     if (state.previewActive) {
       img.removeAttribute("src");
@@ -430,15 +439,21 @@
     setBusy(true, state.previewActive ? "实时流自动对焦中..." : "按需唤醒 CDAF 自动对焦...");
     try {
       const params = collectParams(true);
-      params.focus_mode = state.focusMode === "manual" ? "manual" : "auto";
+      // Clicking "自动对焦" always runs CDAF autofocus even if slider was previously in manual mode
+      params.focus_mode = "auto";
+      delete params.focus_pos;
       const res = await api("POST", "/api/focus", params);
       if (typeof res.position === "number") {
         state.focusPos = res.position;
+        state.focusMode = "auto";
         $("rng-focus").value = String(res.position);
         $("val-focus").textContent = String(res.position);
+        $("af-mode-group").querySelectorAll(".opt-btn").forEach((b) => {
+          b.classList.toggle("active", b.dataset.af === "auto");
+        });
       }
       renderTelemetry(res);
-      showToast(`对焦完成：DAC=${res.position}，锐度=${res.sharpness} (${res.elapsed_ms}ms)`, "ok");
+      showToast(`自动对焦完成：DAC=${res.position}，锐度=${res.sharpness} (${res.elapsed_ms}ms)`, "ok");
       await refreshStatus();
     } catch (err) {
       showToast(err.message, "err");
@@ -689,16 +704,39 @@
       $("json-drawer").hidden = !$("json-drawer").hidden;
     });
 
+    $("vf-image").addEventListener("error", () => {
+      if (state.previewActive) {
+        state.previewStartingUntil = 0;
+        syncPreviewUI(false);
+        showToast("实时取景流已断开或启动失败，已切回待机状态", "err");
+        refreshStatus();
+      }
+    });
+
     $("btn-token").addEventListener("click", () => {
       $("inp-token").value = state.token;
       $("token-modal").hidden = false;
+      $("inp-token").focus();
     });
-    $("btn-save-token").addEventListener("click", async () => {
+    const submitToken = async () => {
       state.token = $("inp-token").value.trim();
       sessionStorage.setItem("tspi_console_token", state.token);
       $("token-modal").hidden = true;
       await refreshStatus();
       await refreshGallery();
+      startStatusPolling();
+    };
+    $("btn-save-token").addEventListener("click", submitToken);
+    $("btn-cancel-token").addEventListener("click", () => {
+      $("token-modal").hidden = true;
+    });
+    $("inp-token").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        submitToken();
+      } else if (e.key === "Escape") {
+        $("token-modal").hidden = true;
+      }
     });
 
     // Cleanly stop preview if user closes or navigates away from tab
@@ -707,6 +745,15 @@
         navigator.sendBeacon?.(withTokenUrl("/api/preview/stop"), "{}");
       }
     });
+  }
+
+  function startStatusPolling() {
+    if (state.pollTimer !== null) return;
+    state.pollTimer = setInterval(() => {
+      if (!state.busy && document.visibilityState === "visible") {
+        refreshStatus();
+      }
+    }, 5000);
   }
 
   async function init() {
@@ -720,6 +767,7 @@
         $("btn-token").hidden = false;
         if (!state.token) {
           $("token-modal").hidden = false;
+          $("inp-token").focus();
           return;
         }
       }
@@ -729,11 +777,7 @@
 
     await refreshStatus();
     await refreshGallery();
-    setInterval(() => {
-      if (!state.busy && document.visibilityState === "visible") {
-        refreshStatus();
-      }
-    }, 5000);
+    startStatusPolling();
   }
 
   init();

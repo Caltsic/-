@@ -85,6 +85,8 @@ def main(argv: list[str] | None = None) -> int:
         if shutdown_started.is_set():
             return
         shutdown_started.set()
+        # Lock-free stop signal breaks active MJPEG loops immediately before server.shutdown()
+        server.backend.request_stop()
         threading.Thread(target=server.shutdown, daemon=True).start()
 
     if threading.current_thread() is threading.main_thread():
