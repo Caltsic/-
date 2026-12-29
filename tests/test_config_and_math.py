@@ -182,10 +182,28 @@ class TestResolutionAndCropMath(unittest.TestCase):
                 CameraConfig(exposure=ExposureConfig(ae_stable_delta=bad_val)).validated()
             with self.assertRaises(ValueError):
                 CameraConfig(crop_roi=(bad_val, 0.0, 0.5, 0.5)).validated()
+            with self.assertRaises(ValueError):
+                ExposureConfig(exposure=bad_val).validated()  # type: ignore[arg-type]
+
+        for bad_res in ([True, True], [None, 720], (1920.5, 1080)):
+            with self.assertRaises(ValueError):
+                parse_resolution(bad_res)  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            ExposureConfig(analogue_gain=True).validated()
+        with self.assertRaises(ValueError):
+            FocusConfig(min_pos=True).validated()
 
     def test_camera_config_from_mapping_strict_and_lenient(self) -> None:
-        base = CameraConfig(width=1280, height=720, zoom=2.0, rotation=90).validated()
-        # Lenient mode treats explicit None as omitted (inherits from base/defaults)
+        base = CameraConfig(
+            width=1280,
+            height=720,
+            zoom=2.0,
+            crop_roi=(0.1, 0.1, 0.5, 0.5),
+            rotation=90,
+            focus=FocusConfig(mode="manual", position=860),
+            exposure=ExposureConfig(auto=False, exposure=500, analogue_gain=40),
+        ).validated()
+        # Lenient mode inherits omitted keys from base
         cfg_lenient = CameraConfig.from_mapping(
             {"zoom": None, "fps": None, "rotation": None, "focus_mode": None, "focus_pos": "macro"},
             base=base,
@@ -196,6 +214,33 @@ class TestResolutionAndCropMath(unittest.TestCase):
         self.assertEqual(cfg_lenient.rotation, 90)
         self.assertEqual(cfg_lenient.focus.mode, "manual")
         self.assertEqual(cfg_lenient.focus.position, 860)
+
+        # Explicit None on nullable fields MUST clear base values (never hijack auto -> manual or leak ROI/AE)
+        cfg_cleared = CameraConfig.from_mapping(
+            {
+                "focus_mode": "auto",
+                "focus_pos": None,
+                "crop_roi": None,
+                "zoom": 1.0,
+                "auto_exposure": True,
+                "exposure": None,
+                "analogue_gain": None,
+            },
+            base=base,
+            strict=False,
+        )
+        self.assertEqual(cfg_cleared.focus.mode, "auto")
+        self.assertIsNone(cfg_cleared.focus.position)
+        self.assertIsNone(cfg_cleared.crop_roi)
+        self.assertTrue(cfg_cleared.exposure.auto)
+        self.assertIsNone(cfg_cleared.exposure.exposure)
+        self.assertIsNone(cfg_cleared.exposure.analogue_gain)
+
+        # Explicit focus_mode="auto" or "off" without focus_pos must not inherit stale base manual position
+        for mode in ("auto", "off"):
+            cfg_mode = CameraConfig.from_mapping({"focus_mode": mode}, base=base, strict=False)
+            self.assertEqual(cfg_mode.focus.mode, mode)
+            self.assertIsNone(cfg_mode.focus.position)
 
         # Strict mode rejects explicit None on numeric/enum fields, non-int floats, NaN, and half width/height
         for bad in (
@@ -267,6 +312,12 @@ class TestResolutionAndCropMath(unittest.TestCase):
             with mock.patch("tspi_cam.encoder.shutil.which", return_value="/usr/bin/gst-launch-1.0"):
                 with self.assertRaises(EncoderError):
                     record_hardware_video("/dev/video42 ! fakesink", Path(td) / "a.mp4", 640, 480, 15, 1.0)
+                for bad_dur in (True, None, float("nan"), float("inf"), 0.0):
+                    with self.assertRaises(ValueError):
+                        record_hardware_video("/dev/video42", Path(td) / "a.mp4", 640, 480, 15, bad_dur)  # type: ignore[arg-type]
+                for bad_br in (True, float("inf"), 0):
+                    with self.assertRaises(ValueError):
+                        record_hardware_video("/dev/video42", Path(td) / "a.mp4", 640, 480, 15, 1.0, bitrate_kbps=bad_br)  # type: ignore[arg-type]
 
     def test_allow_mpp_jpeg_defaults_off_and_sub_pipeline_skips_mpp(self) -> None:
         import os

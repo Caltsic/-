@@ -23,7 +23,6 @@ import contextlib
 import ctypes
 import errno
 import functools
-import math
 import os
 import re
 import shutil
@@ -35,7 +34,15 @@ import threading
 from pathlib import Path
 from typing import Any, Iterator
 
-from .config import CropRect, ImageFormat, Rotation, VideoCodec, atomic_write_bytes
+from .config import (
+    CropRect,
+    ImageFormat,
+    Rotation,
+    VideoCodec,
+    _coerce_finite_float,
+    _coerce_int,
+    atomic_write_bytes,
+)
 from .exceptions import EncoderError
 from .v4l2_native import set_video_crop
 
@@ -565,10 +572,15 @@ def record_hardware_video(
     """
     if not shutil.which("gst-launch-1.0"):
         raise EncoderError("gst-launch-1.0 not found; cannot record video.")
-    if isinstance(duration_sec, bool) or not math.isfinite(float(duration_sec)) or float(duration_sec) <= 0:
-        raise ValueError(f"duration_sec must be a finite number > 0, got {duration_sec!r}")
-    if isinstance(fps, bool) or not math.isfinite(float(fps)) or float(fps) <= 0:
-        raise ValueError(f"fps must be a finite number > 0, got {fps!r}")
+    duration_val = _coerce_finite_float(duration_sec, "duration_sec")
+    if duration_val <= 0:
+        raise ValueError(f"duration_sec must be > 0, got {duration_sec!r}")
+    fps_val = _coerce_finite_float(fps, "fps")
+    if fps_val <= 0:
+        raise ValueError(f"fps must be > 0, got {fps!r}")
+    bitrate_val = _coerce_int(bitrate_kbps, "bitrate_kbps")
+    if bitrate_val <= 0:
+        raise ValueError(f"bitrate_kbps must be > 0, got {bitrate_kbps!r}")
     if not _VIDEO_DEV_RE.match(video_device) or ".." in video_device:
         raise EncoderError(f"Unsafe V4L2 device path rejected: {video_device!r}")
 
@@ -579,10 +591,10 @@ def record_hardware_video(
     if crop is not None:
         set_video_crop(video_device, crop)
 
-    fps_int = max(1, min(30, int(round(fps))))
-    num_buffers = max(1, int(round(duration_sec * fps_int)))
+    fps_int = max(1, min(30, int(round(fps_val))))
+    num_buffers = max(1, int(round(duration_val * fps_int)))
     flip_method = _rotation_to_videoflip(rotation)
-    bps = max(500_000, int(bitrate_kbps) * 1000)
+    bps = max(500_000, bitrate_val * 1000)
 
     with _safe_gst_tmpdir("tspi_cam_vid_") as tmpdir:
         tmp_mp4 = Path(tmpdir) / "clip.mp4"
@@ -617,7 +629,7 @@ def record_hardware_video(
             pipe += ["!", "mp4mux", "!", "filesink", f"location={tmp_mp4}"]
             return pipe
 
-        timeout_sec = max(15.0, duration_sec * 3.0 + 15.0)
+        timeout_sec = max(15.0, duration_val * 3.0 + 15.0)
         rc1, _, err1 = _run_gst_subprocess(_build_video_pipeline(True), timeout_sec=timeout_sec)
         if rc1 != 0 or not tmp_mp4.exists() or tmp_mp4.stat().st_size == 0:
             if tmp_mp4.exists():

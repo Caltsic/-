@@ -207,10 +207,9 @@ class TestHardwareE2E(unittest.TestCase):
             self.assertGreater(r1.size_bytes, 5000)
             self.assertIsNotNone(r1.focus)
             assert r1.focus is not None
-            # AF latency budget <= 1.5s in normal scenes (<= 1.85s if dim contrast forces >6 steps).
-            # In dim high-gain light (luma < 60), RKISP 3DNR temporal decay lowers raw Tenengrad
-            # by ~10-16% over the first second even with a stationary lens.
-            cold_budget_ms = 1500.0 if r1.focus.get("steps_evaluated", 0) <= 6 else 1850.0
+            # AF latency budget <= 1.5s in normal scenes; in dim high-gain light (luma < 60),
+            # shallow contrast may force >6 steps and RKISP 3DNR lowers raw Tenengrad ~10-16%.
+            cold_budget_ms = 1850.0 if (r1.luma_mean < 60.0 and r1.focus.get("steps_evaluated", 0) > 6) else 1500.0
             self.assertLessEqual(r1.focus["elapsed_ms"], cold_budget_ms, msg=f"AF too slow: {r1.focus}")
             peak = r1.focus.get("peak_sharpness", r1.focus["sharpness"])
             min_ratio = 0.85 if r1.luma_mean >= 60.0 else (0.78 if r1.luma_mean >= 20.0 else 0.70)
@@ -232,9 +231,9 @@ class TestHardwareE2E(unittest.TestCase):
             ) as cam:
                 cam.set_focus("macro")
                 warm_af = cam.autofocus()
-                # Full-stroke 860->0 return adds ~750ms; low-light scenes with shallow contrast
-                # modulation may require a full 0..900 sweep (>8 steps) before Stage 2.
-                warm_budget_ms = 2300.0 if warm_af.steps_evaluated <= 8 else 3200.0
+                # Full-stroke 860->0 return adds ~750ms; only in dim light (luma < 60) with
+                # shallow contrast forcing >8 steps allow extended full-sweep budget.
+                warm_budget_ms = 3200.0 if (warm_af.luma_mean < 60.0 and warm_af.steps_evaluated > 8) else 2300.0
                 self.assertLessEqual(warm_af.elapsed_ms, warm_budget_ms, msg=f"Warm macro->AF too slow: {warm_af}")
                 warm_peak = warm_af.peak_sharpness or warm_af.sharpness
                 warm_ratio = 0.85 if warm_af.luma_mean >= 60.0 else (0.78 if warm_af.luma_mean >= 20.0 else 0.70)

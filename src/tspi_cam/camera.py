@@ -154,7 +154,10 @@ class IMX415Camera:
     def close(self) -> None:
         """Immediately stop V4L2 stream (sensor -> suspended), power down VCM (0 mA), release lock."""
         try:
-            self._close_stream(clear_session_meta=True)
+            try:
+                self._close_stream(clear_session_meta=True)
+            finally:
+                self._reset_stream_state(clear_session_meta=True)
         finally:
             try:
                 if self._vcm is not None:

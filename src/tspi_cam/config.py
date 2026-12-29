@@ -183,11 +183,17 @@ def _coerce_roi_tuple(raw: Any, name: str) -> tuple[float, float, float, float]:
     )
 
 
+def parse_rotation(val: Any) -> Rotation:
+    """Validate and coerce a clockwise rotation angle (0|90|180|270), raising ValueError otherwise."""
+    rot = _coerce_int(val, "rotation")
+    if rot not in VALID_ROTATIONS:
+        raise ValueError(f"rotation must be one of {VALID_ROTATIONS}, got {val!r}")
+    return rot  # type: ignore[return-value]
+
+
 def set_default_rotation(rotation: int, path: Path | None = None) -> Path:
     """Persist default rotation angle (0|90|180|270) atomically to config JSON."""
-    rot = _parse_rotation_value(rotation)
-    if rot is None:
-        raise ValueError(f"rotation must be one of {VALID_ROTATIONS}, got {rotation!r}")
+    rot = parse_rotation(rotation)
     target = Path(path) if path is not None else user_config_path()
     existing: dict[str, Any] = {}
     try:
@@ -247,7 +253,8 @@ def parse_resolution(spec: str | tuple[int, int]) -> tuple[int, int]:
     if isinstance(spec, (tuple, list)):
         if len(spec) != 2:
             raise ValueError(f"Resolution tuple must have 2 elements, got {spec!r}")
-        w, h = int(spec[0]), int(spec[1])
+        w = _coerce_int(spec[0], "width")
+        h = _coerce_int(spec[1], "height")
     else:
         key = str(spec).strip().lower()
         if key in RESOLUTION_PRESETS:
@@ -376,26 +383,27 @@ class FocusConfig:
             raise ValueError(f"focus.mode must be one of {VALID_FOCUS_MODES}, got {self.mode!r}")
         resolved_pos = resolve_focus_position(self.position)
         roi = validate_normalized_roi(self.roi, name="focus.roi")
-        min_p = int(self.min_pos)
-        max_p = int(self.max_pos)
+        min_p = _coerce_int(self.min_pos, "min_pos")
+        max_p = _coerce_int(self.max_pos, "max_pos")
         if not (VCM_MIN_POS <= min_p <= max_p <= VCM_MAX_POS):
             raise ValueError(
                 f"focus min_pos/max_pos must satisfy {VCM_MIN_POS} <= min_pos <= max_pos <= {VCM_MAX_POS}, "
                 f"got ({min_p}, {max_p})"
             )
-        coarse = int(self.coarse_step)
-        fine = int(self.fine_step)
+        coarse = _coerce_int(self.coarse_step, "coarse_step")
+        fine = _coerce_int(self.fine_step, "fine_step")
         if coarse < 1 or fine < 1:
             raise ValueError(f"coarse_step and fine_step must be >= 1, got ({coarse}, {fine})")
-        settle_ms = int(self.settle_ms)
+        settle_ms = _coerce_int(self.settle_ms, "settle_ms")
         if settle_ms < 0:
             raise ValueError(f"settle_ms must be >= 0, got {settle_ms}")
-        settle_frames = int(self.settle_frames)
+        settle_frames = _coerce_int(self.settle_frames, "settle_frames")
         if settle_frames < 1:
             raise ValueError(f"settle_frames must be >= 1, got {settle_frames}")
-        early_stop = int(self.early_stop_drops)
+        early_stop = _coerce_int(self.early_stop_drops, "early_stop_drops")
         if early_stop < 0:
             raise ValueError(f"early_stop_drops must be >= 0, got {early_stop}")
+        slew = _coerce_int(self.slew_code, "slew_code") & 0x0F
         return FocusConfig(
             mode=self.mode,
             position=resolved_pos,
@@ -407,7 +415,7 @@ class FocusConfig:
             settle_ms=settle_ms,
             settle_frames=settle_frames,
             early_stop_drops=early_stop,
-            slew_code=int(self.slew_code) & 0x0F,
+            slew_code=slew,
         )
 
 
@@ -426,15 +434,15 @@ class ExposureConfig:
     ae_stable_delta: float = 2.0         # Stop warmup early when Y-mean delta < threshold
 
     def validated(self) -> "ExposureConfig":
-        exp = int(self.exposure) if self.exposure is not None else None
+        exp = _coerce_int(self.exposure, "exposure") if self.exposure is not None else None
         if exp is not None and not (4 <= exp <= 2242):
             raise ValueError(f"exposure must be in 4..2242, got {exp}")
-        gain = int(self.analogue_gain) if self.analogue_gain is not None else None
+        gain = _coerce_int(self.analogue_gain, "analogue_gain") if self.analogue_gain is not None else None
         if gain is not None and not (0 <= gain <= 240):
             raise ValueError(f"analogue_gain must be in 0..240, got {gain}")
-        min_w = int(self.min_warmup_frames)
-        max_w = int(self.max_warmup_frames)
-        warm = int(self.warmup_frames)
+        min_w = _coerce_int(self.min_warmup_frames, "min_warmup_frames")
+        max_w = _coerce_int(self.max_warmup_frames, "max_warmup_frames")
+        warm = _coerce_int(self.warmup_frames, "warmup_frames")
         if min_w < 1 or max_w < min_w or warm < 1:
             raise ValueError(
                 f"warmup bounds invalid: min={min_w}, warmup={warm}, max={max_w}"
@@ -577,8 +585,11 @@ class CameraConfig:
             if has_h:
                 h = _coerce_int(params["height"], "height")
 
-        crop_roi_raw = params.get("crop_roi")
-        crop_roi = _coerce_roi_tuple(crop_roi_raw, "crop_roi") if crop_roi_raw is not None else cfg.crop_roi
+        if "crop_roi" in params:
+            crop_roi_raw = params["crop_roi"]
+            crop_roi = _coerce_roi_tuple(crop_roi_raw, "crop_roi") if crop_roi_raw is not None else None
+        else:
+            crop_roi = cfg.crop_roi
 
         focus_roi_raw = params.get("focus_roi")
         focus_roi = (
@@ -587,27 +598,35 @@ class CameraConfig:
             else cfg.focus.roi
         )
 
-        raw_focus_pos = params.get("focus_pos")
-        if raw_focus_pos is None:
-            resolved_focus_pos = cfg.focus.resolve_position()
-        else:
-            if strict and not isinstance(raw_focus_pos, (int, str)):
-                raise ValueError(
-                    f"Parameter 'focus_pos' must be an int or preset string, got {raw_focus_pos!r}"
-                )
-            resolved_focus_pos = resolve_focus_position(raw_focus_pos)
-
+        explicit_focus_mode = False
         if _has("focus_mode"):
             raw_fmode = params["focus_mode"]
+            explicit_focus_mode = True
         elif not strict and params.get("mode") is not None:
             raw_fmode = params["mode"]
+            explicit_focus_mode = True
         else:
             raw_fmode = cfg.focus.mode
         if not isinstance(raw_fmode, str):
             raise ValueError(f"Parameter 'focus_mode' must be a string, got {raw_fmode!r}")
         focus_mode = raw_fmode
-        if resolved_focus_pos is not None and focus_mode == "auto":
-            focus_mode = "manual"
+
+        if "focus_pos" in params:
+            raw_focus_pos = params["focus_pos"]
+            if raw_focus_pos is None:
+                resolved_focus_pos: int | None = None
+            else:
+                if strict and not isinstance(raw_focus_pos, (int, str)):
+                    raise ValueError(
+                        f"Parameter 'focus_pos' must be an int or preset string, got {raw_focus_pos!r}"
+                    )
+                resolved_focus_pos = resolve_focus_position(raw_focus_pos)
+                if resolved_focus_pos is not None and focus_mode == "auto":
+                    focus_mode = "manual"
+        elif explicit_focus_mode and focus_mode in ("auto", "off"):
+            resolved_focus_pos = None
+        else:
+            resolved_focus_pos = cfg.focus.resolve_position()
 
         focus = FocusConfig(
             mode=focus_mode,  # type: ignore[arg-type]
@@ -623,10 +642,20 @@ class CameraConfig:
             slew_code=cfg.focus.slew_code,
         )
 
-        exp_raw = params.get("exposure")
-        gain_raw = params.get("analogue_gain")
-        exp_val = _coerce_int(exp_raw, "exposure") if exp_raw is not None else cfg.exposure.exposure
-        gain_val = _coerce_int(gain_raw, "analogue_gain") if gain_raw is not None else cfg.exposure.analogue_gain
+        if "exposure" in params:
+            exp_raw = params["exposure"]
+            exp_val = _coerce_int(exp_raw, "exposure") if exp_raw is not None else None
+        else:
+            exp_raw = None
+            exp_val = cfg.exposure.exposure
+
+        if "analogue_gain" in params:
+            gain_raw = params["analogue_gain"]
+            gain_val = _coerce_int(gain_raw, "analogue_gain") if gain_raw is not None else None
+        else:
+            gain_raw = None
+            gain_val = cfg.exposure.analogue_gain
+
         if params.get("auto_exposure") is not None:
             auto_exp = bool(params["auto_exposure"])
         elif exp_raw is not None or gain_raw is not None:

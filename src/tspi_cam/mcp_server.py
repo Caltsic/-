@@ -23,7 +23,10 @@ from .config import (
     PACKAGE_VERSION,
     SENSOR_MAX_HEIGHT,
     SENSOR_MAX_WIDTH,
+    _coerce_finite_float,
+    _coerce_int,
     get_default_rotation,
+    parse_rotation,
     resolve_focus_position,
 )
 from .daemon import DaemonClient, resolve_socket_path
@@ -188,9 +191,7 @@ def _parse_env_float(env_var: str, default: float, lo: float, hi: float) -> floa
 
 def _resolve_mcp_idle_timeout(idle_timeout_sec: float | None = None) -> float:
     if idle_timeout_sec is not None:
-        val = float(idle_timeout_sec)
-        if not math.isfinite(val):
-            raise ValueError(f"idle_timeout_sec must be finite, got {idle_timeout_sec!r}")
+        val = _coerce_finite_float(idle_timeout_sec, "idle_timeout_sec")
         return max(1.0, min(120.0, val))
     return _parse_env_float("TSPI_CAM_MCP_IDLE_TIMEOUT", DEFAULT_MCP_IDLE_TIMEOUT_SEC, 1.0, 120.0)
 
@@ -512,12 +513,7 @@ def _effective_mcp_rotation(args: dict[str, Any]) -> int:
     raw = args.get("rotation")
     if raw is None:
         return int(get_default_rotation())
-    if isinstance(raw, bool) or (isinstance(raw, float) and not (math.isfinite(raw) and raw.is_integer())):
-        raise ValueError(f"rotation must be 0, 90, 180, or 270, got {raw!r}")
-    rot = int(raw)
-    if rot not in (0, 90, 180, 270):
-        raise ValueError(f"rotation must be 0, 90, 180, or 270, got {raw!r}")
-    return rot
+    return int(parse_rotation(raw))
 
 
 def _build_direct_config(args: dict[str, Any], default_res: str = "1080p") -> tuple[CameraConfig, int | None]:
@@ -531,9 +527,9 @@ def _build_direct_config(args: dict[str, Any], default_res: str = "1080p") -> tu
     return cfg, cfg.focus.resolve_position()
 
 
-def _daemon_base_params(args: dict[str, Any], default_focus_mode: str = "auto") -> dict[str, Any]:
+def _daemon_base_params(args: dict[str, Any]) -> dict[str, Any]:
     focus_pos = resolve_focus_position(args.get("focus_pos"))
-    focus_mode = str(_arg(args, "focus_mode", default_focus_mode))
+    focus_mode = str(_arg(args, "focus_mode", "auto"))
     if focus_pos is not None and focus_mode == "auto":
         focus_mode = "manual"
     params = {k: v for k, v in args.items() if v is not None}
@@ -584,8 +580,8 @@ def _tool_capture(
         Path(tempfile.gettempdir()) / f"tspi_cam_{int(time.time() * 1000)}.{ext}"
     )
     return_image = bool(_arg(args, "return_image", True))
-    max_inline_bytes = int(_arg(args, "max_inline_bytes", DEFAULT_MAX_INLINE_BYTES))
-    inline_max_width = int(_arg(args, "inline_max_width", DEFAULT_INLINE_MAX_WIDTH))
+    max_inline_bytes = _coerce_int(_arg(args, "max_inline_bytes", DEFAULT_MAX_INLINE_BYTES), "max_inline_bytes")
+    inline_max_width = _coerce_int(_arg(args, "inline_max_width", DEFAULT_INLINE_MAX_WIDTH), "inline_max_width")
     keep_warm = bool(_arg(args, "keep_warm", False))
     include_curve = bool(_arg(args, "include_focus_curve", False))
 
@@ -691,8 +687,8 @@ def _tool_burst(
     out_dir = _arg(args, "output_dir", "") or str(
         Path(tempfile.gettempdir()) / f"tspi_cam_burst_{int(time.time() * 1000)}"
     )
-    count = int(_arg(args, "count", 3))
-    interval_ms = int(_arg(args, "interval_ms", 200))
+    count = _coerce_int(_arg(args, "count", 3), "count")
+    interval_ms = _coerce_int(_arg(args, "interval_ms", 200), "interval_ms")
     prefix = str(_arg(args, "prefix", "burst"))
     keep_warm = bool(_arg(args, "keep_warm", False))
 
@@ -759,15 +755,21 @@ def _tool_record_video(
     out_video = _arg(args, "output_path", "")
     if not out_video:
         raise ValueError("camera_record_video requires 'output_path'")
-    duration_sec = float(_arg(args, "duration_sec", 5.0))
+    duration_sec = _coerce_finite_float(_arg(args, "duration_sec", 5.0), "duration_sec")
+    if duration_sec <= 0:
+        raise ValueError(f"duration_sec must be > 0, got {duration_sec!r}")
     codec = str(_arg(args, "codec", "h264"))
-    bitrate_kbps = int(_arg(args, "bitrate_kbps", 8000))
+    bitrate_kbps = _coerce_int(_arg(args, "bitrate_kbps", 8000), "bitrate_kbps")
+    if bitrate_kbps <= 0:
+        raise ValueError(f"bitrate_kbps must be > 0, got {bitrate_kbps!r}")
 
     if use_daemon:
         if session is not None:
             session.close_if_open()
         params = _daemon_base_params(args)
         params["output_path"] = str(out_video)
+        params["duration_sec"] = duration_sec
+        params["bitrate_kbps"] = bitrate_kbps
         timeout = max(60.0, duration_sec * 3.0 + 30.0)
         res_dict = client.call("video", params, timeout_sec=timeout)
     elif session is not None:

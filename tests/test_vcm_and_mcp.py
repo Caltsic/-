@@ -727,11 +727,20 @@ class TestDaemonConfigAndCLI(unittest.TestCase):
         topo_ok.vcm_accessible = True
 
         class _StuckVCM:
-            def __init__(self, **_kw): pass
-            def __enter__(self): return self
-            def __exit__(self, *_a): pass
-            def power_down(self): return True
-            def read_state(self): return VCMState(position=200, power_down=False, moving=False, slew_code=4)
+            def __init__(self, **_kw):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                pass
+
+            def power_down(self):
+                return True
+
+            def read_state(self):
+                return VCMState(position=200, power_down=False, moving=False, slew_code=4)
 
         with (
             mock.patch("tspi_cam.camera.discover_camera", return_value=topo_ok),
@@ -972,12 +981,37 @@ class TestMCPProtocol(unittest.TestCase):
         self.assertEqual(cfg.rotation, 90)
         self.assertIsNone(fpos)
 
-        # Boolean rotation rejected
-        err_rot = handle_jsonrpc_message(
-            {"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "camera_capture", "arguments": {"rotation": False}}}
-        )
-        assert err_rot is not None
-        self.assertTrue(err_rot["result"]["isError"])
+        # Boolean and non-int rotation rejected cleanly as ValueError
+        for bad_rot in (False, [], 90.5):
+            err_rot = handle_jsonrpc_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 9,
+                    "method": "tools/call",
+                    "params": {"name": "camera_capture", "arguments": {"rotation": bad_rot}},
+                }
+            )
+            assert err_rot is not None
+            self.assertTrue(err_rot["result"]["isError"])
+            self.assertIn("ValueError", err_rot["result"]["content"][0]["text"])
+
+        # MCP video must reject bool/non-finite duration_sec and bitrate_kbps before invoking daemon/encoder
+        for bad_vid_args in (
+            {"output_path": "/tmp/v.mp4", "duration_sec": True},
+            {"output_path": "/tmp/v.mp4", "duration_sec": float("inf")},
+            {"output_path": "/tmp/v.mp4", "bitrate_kbps": True},
+        ):
+            err_vid = handle_jsonrpc_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 11,
+                    "method": "tools/call",
+                    "params": {"name": "camera_record_video", "arguments": bad_vid_args},
+                }
+            )
+            assert err_vid is not None
+            self.assertTrue(err_vid["result"]["isError"])
+            self.assertIn("ValueError", err_vid["result"]["content"][0]["text"])
 
         # Non-finite timeouts rejected / ignored
         with self.assertRaises(ValueError):

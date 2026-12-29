@@ -113,7 +113,7 @@ def _parse_http_origin_host(url_value: str) -> str | None:
 
 def _parse_byte_range(range_hdr: str, total: int) -> tuple[int, int] | None:
     """Parse a single RFC 7233 `bytes=...` Range header against `total`; return None if unsatisfiable."""
-    if total <= 0:
+    if total <= 0 or not range_hdr.startswith("bytes="):
         return None
     spec = range_hdr[6:].split(",", 1)[0].strip()
     parts = spec.split("-")
@@ -289,8 +289,11 @@ class _ConsoleRequestHandler(BaseHTTPRequestHandler):
             return {}
         raw = self.rfile.read(length)
         try:
-            parsed = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            def _reject_nonfinite(token: str) -> Any:
+                raise ValueError(f"Non-finite JSON constant not allowed: {token}")
+
+            parsed = json.loads(raw.decode("utf-8"), parse_constant=_reject_nonfinite)
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
             self._send_json({"ok": False, "error": f"Malformed JSON: {exc}"}, HTTPStatus.BAD_REQUEST)
             return None
         if not isinstance(parsed, dict):

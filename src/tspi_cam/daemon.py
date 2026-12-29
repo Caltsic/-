@@ -16,6 +16,8 @@ from .camera import IMX415Camera
 from .config import (
     CameraConfig,
     DEFAULT_RUNTIME_DIR,
+    _coerce_finite_float,
+    _coerce_int,
     get_default_rotation,
 )
 from .discovery import read_sensor_runtime_status
@@ -223,16 +225,19 @@ class CameraDaemon:
                 self._cam.config = cfg
                 if not self._cam.is_open:
                     self._cam.open()
+                raw_max_inline = params.get("max_inline_bytes")
+                max_inline = (
+                    _coerce_int(raw_max_inline, "max_inline_bytes")
+                    if raw_max_inline is not None
+                    else None
+                )
+                raw_inline_w = params.get("inline_max_width")
+                inline_w = _coerce_int(raw_inline_w, "inline_max_width") if raw_inline_w is not None else 1280
                 cap_res = self._cam.snap(
                     output_path=params.get("output_path"),
-                    image_format=params.get("image_format"),
-                    jpeg_quality=params.get("jpeg_quality"),
-                    rotation=params.get("rotation"),
-                    focus_mode=params.get("focus_mode"),
-                    focus_pos=params.get("focus_pos"),
                     include_base64=bool(params.get("include_base64", False)),
-                    max_inline_bytes=params.get("max_inline_bytes"),
-                    inline_max_width=int(params.get("inline_max_width", 1280)),
+                    max_inline_bytes=max_inline,
+                    inline_max_width=inline_w,
                     close_after=bool(params.get("close_after", False)),
                 )
                 if self._cam.is_open:
@@ -245,12 +250,16 @@ class CameraDaemon:
                 cfg = _config_from_params(params, self._session_base_config)
                 self._cam.config = cfg
                 close_after = bool(params.get("close_after", True))
+                raw_count = params.get("count")
+                count = _coerce_int(raw_count, "count") if raw_count is not None else 3
+                raw_interval = params.get("interval_ms")
+                interval_ms = _coerce_int(raw_interval, "interval_ms") if raw_interval is not None else 200
                 if not self._cam.is_open:
                     self._cam.open()
                 frames = self._cam.capture_burst(
                     output_dir=str(params["output_dir"]),
-                    count=int(params.get("count", 3)),
-                    interval_ms=int(params.get("interval_ms", 200)),
+                    count=count,
+                    interval_ms=interval_ms,
                     prefix=str(params.get("prefix", "burst")),
                     close_after=close_after,
                 )
@@ -286,14 +295,18 @@ class CameraDaemon:
                 if not params.get("output_path"):
                     return {"ok": False, "error": "video requires 'output_path'"}
                 cfg = _config_from_params(params, self._session_base_config)
+                raw_dur = params.get("duration_sec")
+                duration_sec = _coerce_finite_float(raw_dur, "duration_sec") if raw_dur is not None else 5.0
+                raw_br = params.get("bitrate_kbps")
+                bitrate_kbps = _coerce_int(raw_br, "bitrate_kbps") if raw_br is not None else 8000
                 self._cam.config = cfg
                 if self._cam.is_open:
                     self._cam.close()
                 vres = self._cam.record_video(
                     output_path=str(params["output_path"]),
-                    duration_sec=float(params.get("duration_sec", 5.0)),
+                    duration_sec=duration_sec,
                     codec=params.get("codec", "h264"),
-                    bitrate_kbps=int(params.get("bitrate_kbps", 8000)),
+                    bitrate_kbps=bitrate_kbps,
                 )
                 return {"ok": True, "result": vres.as_dict()}
 
