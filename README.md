@@ -123,7 +123,48 @@ with IMX415Camera(CameraConfig(width=1920, height=1080)) as cam:
 
 ---
 
-## 开发与协作规范
+## Git 开发与 PR 协作流程
+
+本项目采用 **受保护主干 + 分支 PR + 独立严苛审阅** 的协作模式，确保核心驱动稳定性与硬件零空闲功耗底线（详细规则见 [AGENTS.md](./AGENTS.md)）：
+
+### 1. 分支策略与改动分级
+
+- **`main` 主干**：始终保持可部署、全量测试通过的稳定状态；**禁止将非微小改动直接提交至 `main`**。
+- **改动分级**：仅几十行以内的微小改动（如少量文档补全、单点小修）可直接提交；其余所有功能开发、缺陷修复、重构优化均必须走完整 PR 闭环。
+- **分支命名**：从最新 `main` 切出语义化分支——`feat/<topic>`、`fix/<topic>`、`refactor/<topic>`、`docs/<topic>`。
+- **提交规范**：使用 Conventional Commits 前缀（`feat:` / `fix:` / `refactor:` / `docs:`），保持单次提交职责单一、无临时文件或敏感信息。
+
+### 2. 标准 PR 闭环步骤
+
+1. **同步主干并新建分支**：基于最新 `origin/main` 创建功能/修复分支。
+2. **开发与双端验证**：
+   - **本地检查**：通过 `pyflakes`、`flake8 --select=F,E9,W6,E7`、`mypy --platform linux`、`node --check` 及核心/控制台 `unittest`。
+   - **板端实机 E2E**：涉及驱动、对焦、ISP、编码、MCP 或控制台改动时，必须在 RK3576 实机以非 `root` 用户（`lckfb`）跑通全量 E2E，并确认核心/`console/`解耦边界与零空闲功耗（`runtime_status == "suspended"`、`vcm_state.power_down == true`、`low_power_idle == true`）。
+3. **推送分支并发起 PR**：使用 `gh pr create` 提 PR 至 `main`，说明改动范围、风险点与实测证据。
+4. **独立严苛审阅（一 PR 一新线程）**：为每个新 PR 拉起全新独立的 Gemini 4 Neon 审阅线程（不复用历史 PR 线程）；仅提供简明客观的硬件背景、PR 链接与验证信息，避免冗长上下文干扰判断；审阅方以对抗视角直查 diff 并在本地独立复验。
+5. **多轮迭代直至认可**：若审阅方提出 `CHANGES REQUESTED`，在同一 PR 分支逐条修复、补充回归测试并重测推送，由同一审阅线程继续复审。
+6. **审阅方合并关闭与主干同步**：仅当审阅方明确给出 `APPROVED` 后，由**审阅方**执行 Squash 合并并删除远端分支；随后开发方同步本地 `main`，并在需要时更新板端部署。
+
+### 3. 常用命令速查
+
+```bash
+# 1. 同步主干并切出新分支
+git checkout main && git pull --ff-only origin main
+git checkout -b feat/<topic>
+
+# 2. 提交、推送并创建 PR
+git add -A && git commit -m "feat: <summary>"
+git push -u origin feat/<topic>
+gh pr create --base main --head feat/<topic> --title "<title>" --body "<summary & verification>"
+
+# 3. 审阅方批准后合并关闭（由审阅方执行）
+gh pr merge <pr-number> --squash --delete-branch
+
+# 4. 合并后同步本地主干并清理远端已删分支引用
+git checkout main && git pull --ff-only origin main && git fetch --prune origin
+```
+
+### 4. 相关文档
 
 - 开发进度、硬件探索发现与已知待优化问题归档：[docs/DEVELOPMENT_STATUS.md](./docs/DEVELOPMENT_STATUS.md)
-- PR 与独立审阅流程规范：[AGENTS.md](./AGENTS.md)（首版合入 `main` 后，所有非微小改动均走独立分支 + GitHub PR + 全新独立 Gemini 4 Neon 线程审阅并由审阅方合并关闭）。
+- Agent 开发与独立审阅强制规范：[AGENTS.md](./AGENTS.md)
